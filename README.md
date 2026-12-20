@@ -29,9 +29,25 @@ Chromium 소스는 여기에 담지 않습니다. 이 저장소에는 다음만 
 
 패치는 Chrome 릴리스(약 4주)마다 리베이스해야 하므로 작게 유지합니다.
 
+## 빌드
+
+```sh
+scripts/checkout.sh 8195          # Chromium + CEF 체크아웃 (빌드 안 함)
+scripts/build.sh dev              # 개발용: out/Dev_GN_arm64
+scripts/build.sh official         # 배포용: out/Release_GN_arm64 + dist/ 배포본
+```
+
+| 모드 | 설정 | 용도 |
+|---|---|---|
+| `dev` | 공식 빌드 끔(LTO/PGO 없음), 심볼 없음, Release | 패치 작성·테스트. 링크가 빠르고 증분 빌드가 짧음 |
+| `official` | 공식 빌드(LTO + PGO), `symbol_level=1`, 최소 배포본 생성 | 릴리스 |
+
+두 모드 모두 `proprietary_codecs=true ffmpeg_branding=Chrome`(H.264/AAC)이고 Debug 빌드는 하지 않습니다.
+out 디렉터리가 달라서 서로의 빌드 결과를 무효화하지 않습니다. 기본 타깃은 `cefclient`이고, 뒤에 ninja 타깃을 넘겨 바꿀 수 있습니다.
+
 ## 빌드 환경
 
-- Apple Silicon Mac, Xcode
+- Apple Silicon Mac, Xcode, git-lfs (`brew install git-lfs && git lfs install --skip-repo`)
 - 대소문자를 구분하지 않는 APFS 볼륨, 여유 공간 200GB 이상 권장 (Chromium 소스 + 빌드 결과물)
 - 빌드 볼륨은 Spotlight 색인을 끕니다 (`sudo mdutil -i off <볼륨>`)
 
