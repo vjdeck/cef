@@ -10,8 +10,8 @@ Chromium 소스는 여기에 담지 않습니다. 이 저장소에는 다음만 
 
 ## 왜 직접 빌드하나
 
-1. **웹 영상을 덱으로 바로 보내기.** 지금은 페이지의 `<video>`를 미러 팝업에 다시 그려서
-   CEF OSR 화면 전체(`OnAcceleratedPaint`)를 받습니다. 그 과정에서 JS 단계와 페이지 합성이
+1. **웹 영상을 덱으로 바로 보내기.** 전에는 페이지의 `<video>`를 미러 팝업에 다시 그려서
+   CEF OSR 화면 전체(`OnAcceleratedPaint`)를 받았습니다. 그 과정에서 JS 단계와 페이지 합성이
    두 번 끼어서 프레임이 빠집니다. Chromium 안에서는 영상 프레임이 이미 IOSurface 기반
    SharedImage로 있고, 비디오 요소는 자기 전용 프레임 싱크로 viz에 프레임을 제출합니다.
    그 프레임을 브라우저 프로세스로 넘기는 CEF API를 추가합니다.
@@ -23,11 +23,21 @@ Chromium 소스는 여기에 담지 않습니다. 이 저장소에는 다음만 
 
 | 단계 | 내용 |
 |---|---|
-| 0 | 패치 없이 CEF 브랜치를 빌드하고 VJDeck에 넣어 OBS CEF와 똑같이 동작하는지 확인 (코덱, 샌드박스, OSR zero-copy) |
-| 1 (A1) | 지정한 `<video>`의 프레임 싱크를 viz `FrameSinkVideoCapturer`로 잡고 `CefRenderHandler`에 영상 프레임 콜백(IOSurface, pts, 색공간) 추가. viz 안에서 GPU 복사 1회 |
+| 0 (완료) | 패치 없이 CEF 브랜치를 빌드하고 VJDeck에 넣어 OBS CEF와 똑같이 동작하는지 확인 (코덱, 샌드박스, OSR zero-copy) |
+| 1 (A1, 완료) | 지정한 `<video>`의 프레임 싱크를 viz `FrameSinkVideoCapturer`로 잡아 새 CEF API(`CefBrowserHost::StartVideoExport`)로 IOSurface 프레임을 넘김. viz 패치 없음, GPU 작업은 viz 안에서만. 설계: [docs/design-video-frame-export.md](docs/design-video-frame-export.md) |
+| 1b (완료) | 숨긴 `<video>`(`display:none`, `visibility:hidden`, 0×0 등)와 같은 출처 iframe 안 영상도 내보냄. 그래서 VJDeck은 영상용 미러 없이 export만 씀. 설계: [docs/design-video-export-only.md](docs/design-video-export-only.md) |
 | 2 (A2, 필요할 때만) | 복사 없이 디코더가 만든 SharedImage의 IOSurface를 그대로 내보냄 |
 
 패치는 Chrome 릴리스(약 4주)마다 리베이스해야 하므로 작게 유지합니다.
+
+### 패치 구성
+
+- `patches/cef/*.patch`: CEF 트리(`src/cef`) 변경. 번호 순서대로 쌓이는 패치이고 `git -C chromium_git/chromium/src/cef apply -p0`로 적용합니다.
+- `patches/chromium/*.patch`: Chromium 변경. `src/cef/patch/patches/`로 복사하면 CEF 패치가 `patch.cfg` 맨 끝에 등록한 항목대로 CEF patcher가 적용합니다.
+  - Chromium 패치마다 그것을 등록하는 CEF 패치가 정확히 하나 있습니다. 둘을 한 단계로 묶어 `scripts/apply-patches.sh`가 적용합니다.
+  - CEF patcher는 패치마다 따로 "이미 적용됨"을 판정하므로, 뒤의 Chromium 패치는 앞 패치 hunk의 바뀐 줄과 문맥 줄을 건드리지 않게 만듭니다([docs/design-video-export-only.md](docs/design-video-export-only.md) 2.6절).
+- `scripts/apply-patches.sh`는 다시 돌려도 안전합니다. `src/cef`가 앞의 몇 단계까지 적용된 상태인지 임시 인덱스에서 판정해 나머지만 적용하고, 그 밖의 상태면 아무것도 바꾸지 않고 실패합니다.
+- 적용 뒤 `cef_create_projects.sh`를 돌리면 번역 파일 생성과 패치 적용이 함께 됩니다.
 
 ## 빌드
 

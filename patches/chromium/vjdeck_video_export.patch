@@ -1,0 +1,90 @@
+diff --git third_party/blink/public/platform/web_media_player.h third_party/blink/public/platform/web_media_player.h
+index 6741447..3859e57 100644
+--- third_party/blink/public/platform/web_media_player.h
++++ third_party/blink/public/platform/web_media_player.h
+@@ -445,6 +445,13 @@ class WebMediaPlayer {
+   // SurfaceId associated to it.
+   virtual std::optional<viz::SurfaceId> GetSurfaceId() { return std::nullopt; }
+ 
++  // Keep submitting video frames to the video's own CompositorFrameSink even
++  // while the video is scrolled out of view or otherwise not drawn by the
++  // page, so an embedder-owned capturer of that frame sink keeps receiving
++  // frames. Used by CEF video frame export (VJDeck). Has no effect until the
++  // player uses a surface layer; the value is kept and applied at that point.
++  virtual void SetForceSubmitForExternalCapture(bool force_submit) {}
++
+   // Provide the media URL, after any redirects are applied.  May return an
+   // empty GURL, which will be interpreted as "use the original URL".
+   virtual GURL GetSrcAfterRedirects() { return GURL(); }
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.cc third_party/blink/renderer/platform/media/web_media_player_impl.cc
+index 0cc8470..c0e6863 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.cc
++++ third_party/blink/renderer/platform/media/web_media_player_impl.cc
+@@ -877,7 +877,8 @@ void WebMediaPlayerImpl::OnDisplayTypeChanged(
+             &VideoFrameCompositor::SetForceSubmit,
+             CrossThreadUnretained(compositor_.get()),
+             display_type ==
+-                WebMediaPlayer::DisplayType::kVideoPictureInPicture));
++                    WebMediaPlayer::DisplayType::kVideoPictureInPicture ||
++                force_submit_for_external_capture_));
+ 
+     if (display_type == WebMediaPlayer::DisplayType::kVideoPictureInPicture) {
+       // In picture in picture mode, since the video is compositing in the PIP
+@@ -2223,7 +2224,7 @@ void WebMediaPlayerImpl::ActivateSurfaceLayerForVideo() {
+           &VideoFrameCompositor::EnableSubmission,
+           CrossThreadUnretained(compositor_.get()), bridge_->GetSurfaceId(),
+           pipeline_metadata_.video_decoder_config.video_transformation(),
+-          IsInVideoPictureInPicture()));
++          IsInVideoPictureInPicture() || force_submit_for_external_capture_));
+   bridge_->SetContentsOpaque(opaque_);
+ 
+   // If the element is already in video Picture-in-Picture mode, it means that
+@@ -3672,6 +3673,25 @@ std::optional<viz::SurfaceId> WebMediaPlayerImpl::GetSurfaceId() {
+   return bridge_->GetSurfaceId();
+ }
+ 
++void WebMediaPlayerImpl::SetForceSubmitForExternalCapture(bool force_submit) {
++  DCHECK(main_task_runner_->BelongsToCurrentThread());
++  if (force_submit_for_external_capture_ == force_submit) {
++    return;
++  }
++  force_submit_for_external_capture_ = force_submit;
++
++  // Before the surface layer exists the value is picked up by
++  // ActivateSurfaceLayerForVideo().
++  if (!surface_layer_for_video_enabled_) {
++    return;
++  }
++  PostCrossThreadTask(
++      *vfc_task_runner_, FROM_HERE,
++      CrossThreadBindOnce(&VideoFrameCompositor::SetForceSubmit,
++                          CrossThreadUnretained(compositor_.get()),
++                          force_submit || IsInVideoPictureInPicture()));
++}
++
+ void WebMediaPlayerImpl::RequestVideoFrameCallback() {
+   // If the first frame hasn't been received, kick off a request to generate one
+   // since we may not always do so for hidden preload=metadata playbacks.
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.h third_party/blink/renderer/platform/media/web_media_player_impl.h
+index b819df2..ebea181 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.h
++++ third_party/blink/renderer/platform/media/web_media_player_impl.h
+@@ -339,6 +339,7 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   bool IsOpaque() const override;
+   int GetPlayerId() override { return player_id_; }
+   std::optional<viz::SurfaceId> GetSurfaceId() override;
++  void SetForceSubmitForExternalCapture(bool force_submit) override;
+   GURL GetSrcAfterRedirects() override;
+   void RequestVideoFrameCallback() override;
+   std::unique_ptr<WebMediaPlayer::VideoFramePresentationMetadata>
+@@ -1040,6 +1041,10 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   // Whether surface layer is currently in use to display frames.
+   bool surface_layer_for_video_enabled_ = false;
+ 
++  // Set by SetForceSubmitForExternalCapture(). OR-ed with the
++  // Picture-in-Picture state wherever force-submit is computed.
++  bool force_submit_for_external_capture_ = false;
++
+   CreateSurfaceLayerBridgeCB create_bridge_callback_;
+ 
+   bool initial_video_height_recorded_ = false;

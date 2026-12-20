@@ -1,0 +1,520 @@
+diff --git include/cef_browser.h include/cef_browser.h
+index f52b17b2c..27147e630 100644
+--- include/cef_browser.h
++++ include/cef_browser.h
+@@ -1224,7 +1224,10 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
+   /// HTMLVideoElement. Frames are captured from the video's own compositor
+   /// surface at its natural size (or |settings| limits) and delivered to
+   /// |handler| as shared textures (IOSurface on macOS, BGRA). The element
+-  /// must belong to the document of |frame|. |frame|, |element_expression|
++  /// must belong to the document of |frame| or of a descendant frame in the
++  /// same renderer process whose DOM the expression can reach (usually a
++  /// same-origin <iframe>; this is not a strict same-origin check).
++  /// |frame|, |element_expression|
+   /// and |handler| are required: the generated wrapper rejects a null or empty
+   /// value. Returns nullptr if |frame| does not belong to this browser. The
+   /// result of resolving the element is reported through
+diff --git include/cef_video_export.h include/cef_video_export.h
+index fad681c0c..61d47905d 100644
+--- include/cef_video_export.h
++++ include/cef_video_export.h
+@@ -67,10 +67,13 @@ class CefVideoExport : public virtual CefBaseRefCounted {
+   ///
+   /// Evaluate |element_expression| again in the frame the export was started
+   /// for and switch to the resulting <video> element. Call this after the page
+-  /// replaced the element or loaded new media into it (for example from a
+-  /// "loadedmetadata" listener), because each media load creates a new
+-  /// compositor surface. If resolving fails, capture pauses (no frames of the
+-  /// previous element) and the failure status is reported.
++  /// replaced the element, removed it from the document or loaded new media
++  /// into it (for example from a "loadedmetadata" listener). Each media load
++  /// creates a new compositor surface, and a removed element keeps its export
++  /// settings until Retarget() or Stop() (see
++  /// cef_video_export_settings_t.keep_submitting_when_offscreen). If
++  /// resolving fails, capture pauses (no frames of the previous element) and
++  /// the failure status is reported.
+   /// |element_expression| must not be empty (the generated wrapper rejects an
+   /// empty string and nothing changes); call Stop() to end the export.
+   ///
+diff --git include/internal/cef_types.h include/internal/cef_types.h
+index a63ff4853..a6392b26e 100644
+--- include/internal/cef_types.h
++++ include/internal/cef_types.h
+@@ -4236,9 +4236,11 @@ typedef enum {
+   /// The video has no compositor surface yet (metadata not loaded). Capture
+   /// is paused; call CefVideoExport::Retarget after "loadedmetadata".
+   CEF_VIDEO_EXPORT_STATUS_NO_SURFACE,
+-  /// The element is not part of the frame's current document, or the
+-  /// renderer reported a frame sink outside the frame's renderer process.
+-  /// Capture is paused until Retarget succeeds.
++  /// The element is not part of the current document of the frame or of a
++  /// descendant frame in the same renderer process whose DOM the expression
++  /// can reach (usually a same-origin <iframe>), or the renderer reported a
++  /// frame sink outside the frame's renderer process. Capture is paused until
++  /// Retarget succeeds.
+   CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET,
+   /// The frame navigated, was destroyed or left the active state, its
+   /// renderer process exited, or CEF lost its connection to the frame (also
+@@ -4289,7 +4291,14 @@ typedef struct _cef_video_export_settings_t {
+ 
+   ///
+   /// Set to true (1) to keep the video submitting frames while it is
+-  /// scrolled out of view or otherwise not drawn by the page.
++  /// scrolled out of view or otherwise not drawn by the page, including
++  /// display:none, visibility:hidden, a zero size and content-visibility:
++  /// hidden. The video's compositor surface stays referenced by the page's
++  /// compositor so that it keeps being captured. Removing the element from
++  /// the document does not end this: the setting and the reference stay
++  /// until CefVideoExport::Stop or Retarget (a removed video is normally
++  /// paused, so no new frames arrive). Call one of them when the element goes
++  /// away.
+   ///
+   int keep_submitting_when_offscreen;
+ } cef_video_export_settings_t;
+diff --git libcef/renderer/blink_glue.cc libcef/renderer/blink_glue.cc
+index db6981a34..1f9954a61 100644
+--- libcef/renderer/blink_glue.cc
++++ libcef/renderer/blink_glue.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "cef/libcef/renderer/blink_glue.h"
+ 
++#include "cc/trees/layer_tree_host.h"
+ #include "third_party/blink/public/mojom/frame/frame.mojom-blink.h"
+ #include "third_party/blink/public/mojom/v8_cache_options.mojom-blink.h"
+ #include "third_party/blink/public/platform/web_string.h"
+@@ -28,6 +29,7 @@
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
++#include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
+ #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+ #include "third_party/blink/renderer/core/loader/frame_load_request.h"
+@@ -35,9 +37,11 @@
+ #include "third_party/blink/renderer/core/script/classic_script.h"
+ #include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
+ #include "third_party/blink/renderer/platform/bindings/v8_binding.h"
++#include "third_party/blink/renderer/platform/heap/persistent.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/script_fetch_options.h"
+ #include "third_party/blink/renderer/platform/weborigin/scheme_registry.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
+ #undef LOG
+ 
+ #include "base/logging.h"
+@@ -203,6 +207,47 @@ blink::WebMediaPlayer* GetVideoElementPlayer(const blink::WebElement& element) {
+   return video ? video->GetWebMediaPlayer() : nullptr;
+ }
+ 
++namespace {
++
++// Runs on the main thread whenever the player's SurfaceId changes (see
++// blink::WebMediaPlayer::SetSurfaceKeepAliveForExternalCapture). Keeps the
++// surface referenced by the compositor of the video's current local root.
++std::unique_ptr<cc::ScopedKeepSurfaceAlive> KeepVideoSurfaceReferenced(
++    const blink::WeakPersistent<blink::HTMLVideoElement>& video,
++    const viz::SurfaceId& surface_id) {
++  if (!video) {
++    return nullptr;
++  }
++  blink::LocalFrame* frame = video->GetDocument().GetFrame();
++  blink::WebLocalFrameImpl* web_frame =
++      frame ? blink::WebLocalFrameImpl::FromFrame(frame) : nullptr;
++  blink::WebFrameWidgetImpl* widget =
++      web_frame ? web_frame->LocalRootFrameWidget() : nullptr;
++  // TODO(vjdeck): a non-test accessor (e.g. a WebFrameWidgetImpl method that
++  // returns the keep-alive) if this moves beyond VJDeck's build.
++  cc::LayerTreeHost* host = widget ? widget->LayerTreeHostForTesting() : nullptr;
++  return host ? host->CreateScopedKeepSurfaceAlive(surface_id) : nullptr;
++}
++
++}  // namespace
++
++void SetVideoSurfaceKeepAlive(const blink::WebElement& element, bool keep) {
++  if (element.IsNull()) {
++    return;
++  }
++  blink::WebElement mutable_element = element;
++  auto* video = blink::DynamicTo<blink::HTMLVideoElement>(
++      mutable_element.Unwrap<blink::Element>());
++  blink::WebMediaPlayer* player = video ? video->GetWebMediaPlayer() : nullptr;
++  if (!player) {
++    return;
++  }
++  player->SetSurfaceKeepAliveForExternalCapture(
++      keep ? blink::BindRepeating(&KeepVideoSurfaceReferenced,
++                                  blink::WrapWeakPersistent(video))
++           : blink::WebMediaPlayer::SurfaceKeepAliveCallback());
++}
++
+ v8::Local<v8::Value> ExecuteV8ScriptAndReturnValue(
+     const blink::WebString& source,
+     const blink::WebString& source_url,
+diff --git libcef/renderer/blink_glue.h libcef/renderer/blink_glue.h
+index 39d2986fe..873b7822a 100644
+--- libcef/renderer/blink_glue.h
++++ libcef/renderer/blink_glue.h
+@@ -56,6 +56,14 @@ BLINK_EXPORT bool IsTextControlElement(const blink::WebElement& element);
+ BLINK_EXPORT blink::WebMediaPlayer* GetVideoElementPlayer(
+     const blink::WebElement& element);
+ 
++// DRAFT (VJDeck video export). While |keep| is true, the current player of
++// |element| (an HTMLVideoElement) keeps its surface referenced by the
++// compositor of the element's local root, so viz keeps aggregating (and an
++// export keeps capturing) it while the element is not rendered (display:none
++// etc.). Requires the vjdeck_video_export_hidden Chromium patch. Main thread.
++BLINK_EXPORT void SetVideoSurfaceKeepAlive(const blink::WebElement& element,
++                                           bool keep);
++
+ BLINK_EXPORT v8::MaybeLocal<v8::Value> CallV8Function(
+     v8::Local<v8::Context> context,
+     v8::Local<v8::Function> function,
+diff --git libcef/renderer/frame_impl.cc libcef/renderer/frame_impl.cc
+index 424e94608..19b732b72 100644
+--- libcef/renderer/frame_impl.cc
++++ libcef/renderer/frame_impl.cc
+@@ -17,6 +17,12 @@
+ #endif
+ #endif
+ 
++#include <map>
++#include <optional>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -75,6 +81,127 @@ v8::Isolate* GetFrameIsolate(blink::WebLocalFrame* frame) {
+   return frame->GetAgentGroupScheduler()->Isolate();
+ }
+ 
++// DRAFT (VJDeck video export). The video exports of every CefFrameImpl in this
++// renderer process, keyed by the browser's export id (one counter for the
++// whole browser process, so ids of different frames never collide).
++//
++// Force-submit and the surface keep-alive are settings of the player, and one
++// player may be exported by several frames: a video of a same-process iframe
++// can be exported from the iframe's own CefFrame and from an ancestor's. A
++// player therefore keeps both while any export of any frame asks for them and
++// drops them with the last one. Every change (start, Retarget, release,
++// disconnect, detach) goes through here. Renderer main thread only.
++class VideoExportRegistry {
++ public:
++  struct Entry {
++    // Frame that resolved the export. Only compared, never dereferenced.
++    raw_ptr<const CefFrameImpl> owner;
++    viz::FrameSinkId frame_sink_id;
++    blink::WebElement element;
++    bool keep_submitting_offscreen = false;
++  };
++
++  static VideoExportRegistry& Get() {
++    CEF_REQUIRE_RT();
++    static base::NoDestructor<VideoExportRegistry> registry;
++    return *registry;
++  }
++
++  VideoExportRegistry(const VideoExportRegistry&) = delete;
++  VideoExportRegistry& operator=(const VideoExportRegistry&) = delete;
++
++  // Records the result of a resolve request for |export_id|. A new request
++  // replaces the previous entry, also when it failed (|entry| is empty). The
++  // map is updated before the players, so a player that stays exported never
++  // sees its settings toggle.
++  void Set(uint64_t export_id, std::optional<Entry> entry) {
++    std::optional<Entry> previous;
++    if (auto it = entries_.find(export_id); it != entries_.end()) {
++      previous = std::move(it->second);
++      entries_.erase(it);
++    }
++    if (entry) {
++      entries_[export_id] = *entry;
++    }
++    if (previous &&
++        (!entry || previous->frame_sink_id != entry->frame_sink_id)) {
++      UpdatePlayer(*previous);
++    }
++    if (entry) {
++      UpdatePlayer(*entry);
++    }
++  }
++
++  // Removes the entry of |export_id| if |owner| recorded it.
++  void Remove(const CefFrameImpl* owner, uint64_t export_id) {
++    auto it = entries_.find(export_id);
++    if (it == entries_.end() || it->second.owner != owner) {
++      return;
++    }
++    Entry entry = std::move(it->second);
++    entries_.erase(it);
++    UpdatePlayer(entry);
++  }
++
++  // Removes every entry of |owner|. With |update_players| false the players
++  // are left alone (the frame's document and its players are gone).
++  void RemoveAll(const CefFrameImpl* owner, bool update_players) {
++    std::vector<Entry> removed;
++    for (auto it = entries_.begin(); it != entries_.end();) {
++      if (it->second.owner == owner) {
++        removed.push_back(std::move(it->second));
++        it = entries_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    if (update_players) {
++      for (const auto& entry : removed) {
++        UpdatePlayer(entry);
++      }
++    }
++  }
++
++ private:
++  friend class base::NoDestructor<VideoExportRegistry>;
++  VideoExportRegistry() = default;
++
++  // Applies the settings that the remaining entries ask of the player of
++  // |entry|.
++  void UpdatePlayer(const Entry& entry) {
++    blink::WebMediaPlayer* player =
++        blink_glue::GetVideoElementPlayer(entry.element);
++    if (!player) {
++      return;
++    }
++    // The element may have a new player (new media) by now. Only touch the
++    // player that owns the entry's frame sink; an old player is gone with its
++    // media.
++    const std::optional<viz::SurfaceId> surface_id = player->GetSurfaceId();
++    if (!surface_id || surface_id->frame_sink_id() != entry.frame_sink_id) {
++      return;
++    }
++    bool force_submit = false;
++    for (const auto& [id, other] : entries_) {
++      if (other.frame_sink_id == entry.frame_sink_id &&
++          other.keep_submitting_offscreen) {
++        force_submit = true;
++        break;
++      }
++    }
++    // Requires the vjdeck_video_export Chromium patch. No-op if unchanged.
++    player->SetForceSubmitForExternalCapture(force_submit);
++    // Keeps the video's surface referenced by the page while it is not
++    // rendered (display:none, visibility:hidden, zero size, ...), so viz keeps
++    // aggregating it for the capturer. Same condition as force-submit: without
++    // it the player would not submit frames for an unrendered video anyway.
++    // Requires the vjdeck_video_export_hidden Chromium patch.
++    blink_glue::SetVideoSurfaceKeepAlive(entry.element, force_submit);
++  }
++
++  std::map<uint64_t, Entry> entries_;
++};
++
+ }  // namespace
+ 
+ CefFrameImpl::CefFrameImpl(CefBrowserImpl* browser, blink::WebLocalFrame* frame)
+@@ -441,7 +568,8 @@ void CefFrameImpl::OnDetached() {
+   frame_ = nullptr;
+ 
+   // The document and its players are gone; drop the element references.
+-  exported_videos_.clear();
++  // Exports of other frames keep their own entries.
++  VideoExportRegistry::Get().RemoveAll(this, /*update_players=*/false);
+ 
+   OnDisconnect(DisconnectReason::DETACHED, 0, std::string(), MOJO_RESULT_OK);
+ 
+@@ -933,6 +1061,23 @@ void CefFrameImpl::ReleaseVideoExport(uint64_t export_id) {
+                      weak_ptr_factory_.GetWeakPtr(), export_id));
+ }
+ 
++namespace {
++
++// Whether |candidate| is |frame| or one of its descendants. Frames between
++// them may be remote (e.g. a same-origin grandchild below a cross-origin
++// iframe); |candidate| itself is local since script of |frame| reached it.
++bool IsSameOrDescendantFrame(const blink::WebFrame* candidate,
++                             const blink::WebFrame* frame) {
++  for (const blink::WebFrame* f = candidate; f; f = f->Parent()) {
++    if (f == frame) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
+ void CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame(
+     uint64_t epoch,
+     uint64_t export_id,
+@@ -961,8 +1106,8 @@ void CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame(
+       blink::WebScriptSource(blink::WebString::FromUtf16(expression)));
+ 
+   if (frame_ != frame || epoch != video_export_epoch_) {
+-    // Detached or disconnected while the script ran (|exported_videos_| was
+-    // cleared). Nothing may be recorded for it.
++    // Detached or disconnected while the script ran (this frame's exports were
++    // released). Nothing may be recorded for it.
+     std::move(callback).Run(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE, std::nullopt,
+                             gfx::Size());
+     return;
+@@ -979,9 +1124,12 @@ void CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame(
+   if (element.IsNull()) {
+     status = CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO;
+   } else if (!element.IsConnected() ||
+-             element.GetDocument().GetFrame() != frame) {
+-    // Only elements of this frame's document, not e.g. a video of a
+-    // same-origin iframe that the expression reached.
++             !IsSameOrDescendantFrame(element.GetDocument().GetFrame(),
++                                      frame)) {
++    // Only elements of this frame's document or of a descendant frame in the
++    // same process whose DOM the expression reached (usually a same-origin
++    // iframe; this is not a strict same-origin check). Not e.g. a video of a
++    // same-origin popup or opener, which belongs to another browser.
+     status = CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET;
+   } else if (!(player = blink_glue::GetVideoElementPlayer(element))) {
+     status = CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO;
+@@ -996,79 +1144,27 @@ void CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame(
+   }
+ 
+   // A new request for |export_id| replaces the previous one, also when it
+-  // fails. Update the map first, then the players, so a player that stays
+-  // exported never sees its flag toggle.
+-  std::optional<ExportedVideo> previous;
+-  if (auto it = exported_videos_.find(export_id);
+-      it != exported_videos_.end()) {
+-    previous = std::move(it->second);
+-    exported_videos_.erase(it);
+-  }
+-  if (frame_sink_id) {
+-    exported_videos_[export_id] = {*frame_sink_id, element,
+-                                   keep_submitting_offscreen};
+-  }
+-  if (previous &&
+-      (!frame_sink_id || previous->frame_sink_id != *frame_sink_id)) {
+-    UpdateVideoForceSubmit(previous->frame_sink_id, previous->element);
+-  }
++  // fails.
++  std::optional<VideoExportRegistry::Entry> entry;
+   if (frame_sink_id) {
+-    UpdateVideoForceSubmit(*frame_sink_id, element);
++    entry = VideoExportRegistry::Entry{this, *frame_sink_id, element,
++                                       keep_submitting_offscreen};
+   }
++  VideoExportRegistry::Get().Set(export_id, std::move(entry));
+ 
+   std::move(callback).Run(status, frame_sink_id, natural_size);
+ }
+ 
+ void CefFrameImpl::ReleaseVideoExportOnLocalFrame(uint64_t export_id,
+                                                   blink::WebLocalFrame* frame) {
+-  auto it = exported_videos_.find(export_id);
+-  if (it == exported_videos_.end()) {
+-    return;
+-  }
+-  ExportedVideo video = std::move(it->second);
+-  exported_videos_.erase(it);
+-  UpdateVideoForceSubmit(video.frame_sink_id, video.element);
+-}
+-
+-void CefFrameImpl::UpdateVideoForceSubmit(
+-    const viz::FrameSinkId& frame_sink_id,
+-    const blink::WebElement& element) {
+-  blink::WebMediaPlayer* player = blink_glue::GetVideoElementPlayer(element);
+-  if (!player) {
+-    return;
+-  }
+-  // The element may have a new player (new media) by now. Only touch the
+-  // player that owns |frame_sink_id|; an old player is gone with its media.
+-  const std::optional<viz::SurfaceId> surface_id = player->GetSurfaceId();
+-  if (!surface_id || surface_id->frame_sink_id() != frame_sink_id) {
+-    return;
+-  }
+-  // Several exports may capture the same video. Keep submitting while any of
+-  // them asks for it.
+-  bool force_submit = false;
+-  for (const auto& [id, video] : exported_videos_) {
+-    if (video.frame_sink_id == frame_sink_id &&
+-        video.keep_submitting_offscreen) {
+-      force_submit = true;
+-      break;
+-    }
+-  }
+-  // Requires the vjdeck_video_export Chromium patch. No-op if unchanged.
+-  player->SetForceSubmitForExternalCapture(force_submit);
++  VideoExportRegistry::Get().Remove(this, export_id);
+ }
+ 
+ void CefFrameImpl::ReleaseAllVideoExports() {
+   ++video_export_epoch_;
+-  if (exported_videos_.empty()) {
+-    return;
+-  }
+-  auto videos = std::move(exported_videos_);
+-  exported_videos_.clear();
+-  for (const auto& [id, video] : videos) {
+-    // Recomputed against the now empty map: clears the flag on players that
+-    // are still alive (e.g. a page kept in the bfcache).
+-    UpdateVideoForceSubmit(video.frame_sink_id, video.element);
+-  }
++  // Clears the settings on players that are still alive (e.g. a page kept in
++  // the bfcache) unless an export of another frame still asks for them.
++  VideoExportRegistry::Get().RemoveAll(this, /*update_players=*/true);
+ }
+ 
+ void CefFrameImpl::LoadRequest(cef::mojom::RequestParamsPtr params) {
+diff --git libcef/renderer/frame_impl.h libcef/renderer/frame_impl.h
+index 29b956157..2788d2974 100644
+--- libcef/renderer/frame_impl.h
++++ libcef/renderer/frame_impl.h
+@@ -183,8 +183,6 @@ class CefFrameImpl
+       blink::WebLocalFrame* frame);
+   void ReleaseVideoExportOnLocalFrame(uint64_t export_id,
+                                       blink::WebLocalFrame* frame);
+-  void UpdateVideoForceSubmit(const viz::FrameSinkId& frame_sink_id,
+-                              const blink::WebElement& element);
+   void ReleaseAllVideoExports();
+ 
+   // blink_glue::CefExecutionContextLifecycleStateObserver methods:
+@@ -197,16 +195,11 @@ class CefFrameImpl
+ 
+   bool did_commit_provisional_load_ = false;
+ 
+-  // DRAFT (VJDeck video export). Video elements resolved for each export,
+-  // keyed by the browser's export id. Cleared on detach.
+-  struct ExportedVideo {
+-    viz::FrameSinkId frame_sink_id;
+-    blink::WebElement element;
+-    bool keep_submitting_offscreen = false;
+-  };
+-  std::map<uint64_t, ExportedVideo> exported_videos_;
+-  // Incremented when the browser connection drops; requests sent over an
+-  // older connection are not recorded.
++  // DRAFT (VJDeck video export). Incremented when the browser connection
++  // drops; requests sent over an older connection are not recorded. The
++  // resolved video elements are kept in a registry shared by all frames of
++  // the renderer process (VideoExportRegistry in frame_impl.cc), because one
++  // player may be exported from several frames.
+   uint64_t video_export_epoch_ = 0;
+   bool did_initialize_script_context_ = false;
+ 
+diff --git patch/patch.cfg patch/patch.cfg
+index ee2564154..b896674a2 100644
+--- patch/patch.cfg
++++ patch/patch.cfg
+@@ -942,5 +942,13 @@ patches = [
+     # CefBrowserHost::StartVideoExport. Not upstream. Kept last so upstream
+     # additions do not conflict with it.
+     'name': 'vjdeck_video_export',
++  },
++  {
++    # VJDeck: keep an exported <video> element's surface referenced by the
++    # page while the video is not rendered (display:none etc.), and add
++    # force-submit to MediaStream players
++    # (WebMediaPlayer::SetSurfaceKeepAliveForExternalCapture). Applies on top
++    # of vjdeck_video_export. Not upstream.
++    'name': 'vjdeck_video_export_hidden',
+   }
+ ]

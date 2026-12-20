@@ -1,0 +1,1758 @@
+diff --git BUILD.gn BUILD.gn
+index 6d35ca6..5d946c4 100644
+--- BUILD.gn
++++ BUILD.gn
+@@ -741,6 +741,8 @@ source_set("libcef_static") {
+     "libcef/browser/osr/touch_selection_controller_client_osr.h",
+     "libcef/browser/osr/video_consumer_osr.cc",
+     "libcef/browser/osr/video_consumer_osr.h",
++    "libcef/browser/video_export/video_export_impl.cc",
++    "libcef/browser/video_export/video_export_impl.h",
+     "libcef/browser/osr/web_contents_view_osr.cc",
+     "libcef/browser/osr/web_contents_view_osr.h",
+     "libcef/browser/path_util_impl.cc",
+@@ -1018,6 +1020,7 @@ source_set("libcef_static") {
+     "//components/url_formatter",
+     "//components/user_prefs",
+     "//components/version_info",
++    "//components/viz/host",
+     "//components/viz/service",
+     "//components/web_cache/renderer",
+     "//content/public/app",
+diff --git include/cef_browser.h include/cef_browser.h
+index 150ffea..f52b17b 100644
+--- include/cef_browser.h
++++ include/cef_browser.h
+@@ -48,6 +48,7 @@
+ #include "include/cef_navigation_entry.h"
+ #include "include/cef_registration.h"
+ #include "include/cef_request_context.h"
++#include "include/cef_video_export.h"
+ 
+ class CefBrowserHost;
+ class CefClient;
+@@ -1214,6 +1215,29 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
+   /*--cef(added=15800)--*/
+   virtual void SendWheelEvent(const CefWheelInputEvent& event) = 0;
+ #endif  // CEF_API_ADDED(15800)
++
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++  ///
++  /// Start exporting the frames of a <video> element straight from the
++  /// compositor, without drawing the page. |element_expression| is JavaScript
++  /// evaluated in the main world of |frame| that must return an
++  /// HTMLVideoElement. Frames are captured from the video's own compositor
++  /// surface at its natural size (or |settings| limits) and delivered to
++  /// |handler| as shared textures (IOSurface on macOS, BGRA). The element
++  /// must belong to the document of |frame|. |frame|, |element_expression|
++  /// and |handler| are required: the generated wrapper rejects a null or empty
++  /// value. Returns nullptr if |frame| does not belong to this browser. The
++  /// result of resolving the element is reported through
++  /// CefVideoExportHandler::OnVideoExportStatus. May be called on any thread.
++  /// DRAFT (VJDeck).
++  ///
++  /*--cef(added=experimental)--*/
++  virtual CefRefPtr<CefVideoExport> StartVideoExport(
++      CefRefPtr<CefFrame> frame,
++      const CefString& element_expression,
++      const CefVideoExportSettings& settings,
++      CefRefPtr<CefVideoExportHandler> handler) = 0;
++#endif
+ };
+ 
+ #endif  // CEF_INCLUDE_CEF_BROWSER_H_
+diff --git include/cef_video_export.h include/cef_video_export.h
+new file mode 100644
+index 0000000..fad681c
+--- /dev/null
++++ include/cef_video_export.h
+@@ -0,0 +1,137 @@
++// Copyright (c) 2026 The VJDeck contributors. All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met: see the LICENSE file of the CEF project (BSD 3-Clause).
++//
++// DRAFT (VJDeck): engine-level export of <video> element frames. Not part of
++// upstream CEF. See vjdeck/cef docs/design-video-frame-export.md.
++
++#ifndef CEF_INCLUDE_CEF_VIDEO_EXPORT_H_
++#define CEF_INCLUDE_CEF_VIDEO_EXPORT_H_
++#pragma once
++
++#include "include/cef_api_hash.h"
++#include "include/cef_base.h"
++
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++
++class CefVideoExport;
++
++///
++/// One exported video frame. The shared texture described by the
++/// CefAcceleratedPaintInfo passed together with this object stays valid, and
++/// Chromium does not write to it again, until the last reference to this
++/// object is released. Releasing may happen on any thread. The compositor
++/// keeps a pool of about 10 buffers per capture target and drops new frames
++/// while all of them are held, so keep only the frames that are still being
++/// read.
++///
++/*--cef(source=library,added=experimental)--*/
++class CefVideoFrameLease : public virtual CefBaseRefCounted {
++ public:
++  ///
++  /// Returns the capture counter of this frame. It increases with every frame
++  /// the compositor captured for the current target. A gap shows some
++  /// capture-side drops, but frames lost earlier (not submitted by the video,
++  /// or no free buffer) leave no gap, so do not use it to measure smoothness.
++  ///
++  /*--cef()--*/
++  virtual int64_t GetCaptureCounter() = 0;
++};
++
++///
++/// A video export created by CefBrowserHost::StartVideoExport. The methods of
++/// this class may be called on any thread. An export keeps running, and keeps
++/// itself alive, until it finishes: Stop() is called, the frame goes away or
++/// capture fails. Releasing the last client reference does not stop it.
++///
++/// Before CefShutdown(): call Stop() on every export, keep running the CEF
++/// message loop until each export has reported its final status through
++/// CefVideoExportHandler::OnVideoExportStatus, and release all
++/// CefVideoFrameLease objects. IsActive() turns false before that cleanup has
++/// finished, so do not wait on it. While the runtime shuts down, the final
++/// status may not be delivered.
++///
++/*--cef(source=library,added=experimental)--*/
++class CefVideoExport : public virtual CefBaseRefCounted {
++ public:
++  ///
++  /// Stop the export. CefVideoExportHandler::OnVideoExportStatus will be
++  /// called with CEF_VIDEO_EXPORT_STATUS_STOPPED; no frame is delivered after
++  /// that call. Does nothing if the export has already finished.
++  ///
++  /*--cef()--*/
++  virtual void Stop() = 0;
++
++  ///
++  /// Evaluate |element_expression| again in the frame the export was started
++  /// for and switch to the resulting <video> element. Call this after the page
++  /// replaced the element or loaded new media into it (for example from a
++  /// "loadedmetadata" listener), because each media load creates a new
++  /// compositor surface. If resolving fails, capture pauses (no frames of the
++  /// previous element) and the failure status is reported.
++  /// |element_expression| must not be empty (the generated wrapper rejects an
++  /// empty string and nothing changes); call Stop() to end the export.
++  ///
++  /*--cef()--*/
++  virtual void Retarget(const CefString& element_expression) = 0;
++
++  ///
++  /// Request a frame even if the video content has not changed (for example
++  /// while the video is paused). Applies to the target being captured when
++  /// the request reaches the UI thread; it does not wait for a pending
++  /// Retarget() (a new target starts with a fresh frame anyway).
++  ///
++  /*--cef()--*/
++  virtual void RequestRefresh() = 0;
++
++  ///
++  /// Returns true until the export has finished. Turns false as soon as the
++  /// export starts to finish, before the final status is reported.
++  ///
++  /*--cef()--*/
++  virtual bool IsActive() = 0;
++};
++
++///
++/// Receives the frames of a video export. OnVideoFrame is called on an
++/// internal capture thread (never the UI thread) and must return quickly.
++/// OnVideoExportStatus is called on the UI thread.
++///
++/*--cef(source=client,added=experimental)--*/
++class CefVideoExportHandler : public virtual CefBaseRefCounted {
++ public:
++  ///
++  /// Called when the export state changes. |status| is
++  /// CEF_VIDEO_EXPORT_STATUS_STARTED each time a target element was resolved
++  /// (|natural_size| is then the video's natural size in pixels). Any other
++  /// value means the export is not producing frames; after FRAME_GONE,
++  /// STOPPED and CAPTURE_FAILED the export has finished, after the other
++  /// values Retarget() may be used.
++  ///
++  /// Ordering: OnVideoFrame never delivers a frame of an earlier target after
++  /// this method was called for a later status, and never delivers a frame
++  /// after a finishing status. Frames that follow STARTED belong to that
++  /// target.
++  ///
++  /*--cef()--*/
++  virtual void OnVideoExportStatus(CefRefPtr<CefVideoExport> video_export,
++                                   cef_video_export_status_t status,
++                                   const CefSize& natural_size) {}
++
++  ///
++  /// Called for every captured frame. |info| describes the texture: on macOS
++  /// |info.shared_texture_io_surface| is an IOSurfaceRef whose GPU writes are
++  /// complete. The texture stays valid and unchanged until |frame| is
++  /// released (see CefVideoFrameLease).
++  ///
++  /*--cef()--*/
++  virtual void OnVideoFrame(CefRefPtr<CefVideoExport> video_export,
++                            const CefAcceleratedPaintInfo& info,
++                            CefRefPtr<CefVideoFrameLease> frame) = 0;
++};
++
++#endif  // CEF_API_ADDED(CEF_EXPERIMENTAL)
++
++#endif  // CEF_INCLUDE_CEF_VIDEO_EXPORT_H_
+diff --git include/internal/cef_types.h include/internal/cef_types.h
+index f1adfd2..a63ff48 100644
+--- include/internal/cef_types.h
++++ include/internal/cef_types.h
+@@ -4222,6 +4222,79 @@ typedef struct _cef_task_info_t {
+   int is_gpu_memory_inflated;
+ } cef_task_info_t;
+ 
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++///
++/// Status values reported by CefVideoExportHandler::OnVideoExportStatus.
++/// DRAFT (VJDeck).
++///
++typedef enum {
++  /// A target <video> element was resolved; its frames follow.
++  CEF_VIDEO_EXPORT_STATUS_STARTED,
++  /// The expression threw or did not return an HTMLVideoElement with a
++  /// media player. Capture is paused until Retarget succeeds.
++  CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO,
++  /// The video has no compositor surface yet (metadata not loaded). Capture
++  /// is paused; call CefVideoExport::Retarget after "loadedmetadata".
++  CEF_VIDEO_EXPORT_STATUS_NO_SURFACE,
++  /// The element is not part of the frame's current document, or the
++  /// renderer reported a frame sink outside the frame's renderer process.
++  /// Capture is paused until Retarget succeeds.
++  CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET,
++  /// The frame navigated, was destroyed or left the active state, its
++  /// renderer process exited, or CEF lost its connection to the frame (also
++  /// when CEF reconnects later). The export has finished; start a new one to
++  /// continue.
++  CEF_VIDEO_EXPORT_STATUS_FRAME_GONE,
++  /// CefVideoExport::Stop was called. The export has finished.
++  CEF_VIDEO_EXPORT_STATUS_STOPPED,
++  /// The compositor stopped capturing (no GPU compositing, buffer allocation
++  /// failure or GPU process loss). The export has finished; start a new one
++  /// to try again.
++  CEF_VIDEO_EXPORT_STATUS_CAPTURE_FAILED,
++  CEF_VIDEO_EXPORT_STATUS_NUM_VALUES,
++} cef_video_export_status_t;
++
++///
++/// Settings for CefBrowserHost::StartVideoExport. DRAFT (VJDeck).
++///
++typedef struct _cef_video_export_settings_t {
++  ///
++  /// Size of this structure.
++  ///
++  size_t size;
++
++  ///
++  /// Largest frame size to deliver. 0 (or a negative value) means the video's
++  /// natural size, up to 7680x4320. Larger videos are scaled down by the
++  /// compositor. Positive values are clamped to the range 2..32767.
++  ///
++  int max_width;
++  int max_height;
++
++  ///
++  /// Target sampling period of the compositor's capture scheduler in
++  /// microseconds. It limits the average capture rate; single intervals
++  /// between OnVideoFrame calls can be shorter (the scheduler allows short
++  /// bursts) or longer. 0 (or a negative value) means no limit: frames are
++  /// captured when the compositor draws a new video frame, at most once per
++  /// display refresh.
++  ///
++  int64_t min_frame_interval_us;
++
++  ///
++  /// Set to true (1) to keep the page painting while the browser is hidden.
++  /// Scripts still see document.visibilityState == "hidden".
++  ///
++  int keep_painting_when_hidden;
++
++  ///
++  /// Set to true (1) to keep the video submitting frames while it is
++  /// scrolled out of view or otherwise not drawn by the page.
++  ///
++  int keep_submitting_when_offscreen;
++} cef_video_export_settings_t;
++#endif  // CEF_API_ADDED(CEF_EXPERIMENTAL)
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git include/internal/cef_types_wrappers.h include/internal/cef_types_wrappers.h
+index 6df6c63..3bff226 100644
+--- include/internal/cef_types_wrappers.h
++++ include/internal/cef_types_wrappers.h
+@@ -703,6 +703,14 @@ using CefURLParts = CefStructBase<CefURLPartsTraits>;
+ ///
+ using CefTouchHandleState = CefStructBaseSimple<cef_touch_handle_state_t>;
+ 
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++///
++/// Class representing video export settings. DRAFT (VJDeck).
++///
++using CefVideoExportSettings =
++    CefStructBaseSimple<cef_video_export_settings_t>;
++#endif
++
+ struct CefCookieTraits {
+   using struct_type = cef_cookie_t;
+ 
+diff --git libcef/browser/browser_host_base.cc libcef/browser/browser_host_base.cc
+index ee63fd3..eff14ec 100644
+--- libcef/browser/browser_host_base.cc
++++ libcef/browser/browser_host_base.cc
+@@ -35,6 +35,7 @@
+ #include "content/public/browser/file_select_listener.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/render_view_host.h"
++#include "cef/libcef/browser/video_export/video_export_impl.h"
+ #include "content/public/browser/render_widget_host.h"
+ #include "ui/base/resource/resource_scale_factor.h"
+ #include "ui/gfx/image/image_skia.h"
+@@ -1001,6 +1002,23 @@ void CefBrowserHostBase::SetAxViewportCollapse(bool enabled) {
+   }
+ }
+ 
++CefRefPtr<CefVideoExport> CefBrowserHostBase::StartVideoExport(
++    CefRefPtr<CefFrame> frame,
++    const CefString& element_expression,
++    const CefVideoExportSettings& settings,
++    CefRefPtr<CefVideoExportHandler> handler) {
++  if (!frame || !handler || element_expression.empty()) {
++    return nullptr;
++  }
++  CefRefPtr<CefBrowser> owner = frame->GetBrowser();
++  if (!owner || !owner->IsSame(this)) {
++    return nullptr;
++  }
++  return CefVideoExportImpl::Create(this,
++                                    static_cast<CefFrameHostImpl*>(frame.get()),
++                                    element_expression, settings, handler);
++}
++
+ void CefBrowserHostBase::ReplaceMisspelling(const CefString& word) {
+   if (!CEF_CURRENTLY_ON_UIT()) {
+     CEF_POST_TASK(
+diff --git libcef/browser/browser_host_base.h libcef/browser/browser_host_base.h
+index 16b325a..7a1f969 100644
+--- libcef/browser/browser_host_base.h
++++ libcef/browser/browser_host_base.h
+@@ -285,6 +285,11 @@ class CefBrowserHostBase : public CefBrowserHost,
+   bool IsRenderProcessUnresponsive() override;
+   cef_runtime_style_t GetRuntimeStyle() override;
+   void SetAxViewportCollapse(bool enabled) override;
++  CefRefPtr<CefVideoExport> StartVideoExport(
++      CefRefPtr<CefFrame> frame,
++      const CefString& element_expression,
++      const CefVideoExportSettings& settings,
++      CefRefPtr<CefVideoExportHandler> handler) override;
+ 
+   // CefBrowser methods:
+   bool IsValid() override;
+diff --git libcef/browser/frame_host_impl.cc libcef/browser/frame_host_impl.cc
+index a9bd339..a886d22 100644
+--- libcef/browser/frame_host_impl.cc
++++ libcef/browser/frame_host_impl.cc
+@@ -420,6 +420,45 @@ void CefFrameHostImpl::SendCommandWithResponse(
+           command, std::move(response_callback)));
+ }
+ 
++void CefFrameHostImpl::ResolveVideoFrameSink(
++    uint64_t export_id,
++    const std::u16string& expression,
++    bool keep_submitting_offscreen,
++    cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback) {
++  // If the frame is detached, SendToRenderFrame drops the action and with it
++  // |callback|; the caller wraps |callback| to report that.
++  SendToRenderFrame(
++      __FUNCTION__,
++      base::BindOnce(
++          [](uint64_t export_id, const std::u16string& expression,
++             bool keep_submitting_offscreen,
++             cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback,
++             const RenderFrameType& render_frame) {
++            render_frame->ResolveVideoFrameSink(export_id, expression,
++                                                keep_submitting_offscreen,
++                                                std::move(callback));
++          },
++          export_id, expression, keep_submitting_offscreen,
++          std::move(callback)));
++}
++
++void CefFrameHostImpl::ReleaseVideoExport(uint64_t export_id) {
++  SendToRenderFrame(__FUNCTION__,
++                    base::BindOnce(
++                        [](uint64_t export_id,
++                           const RenderFrameType& render_frame) {
++                          render_frame->ReleaseVideoExport(export_id);
++                        },
++                        export_id));
++}
++
++base::CallbackListSubscription
++CefFrameHostImpl::AddRenderFrameDisconnectCallback(
++    base::RepeatingClosure callback) {
++  CEF_REQUIRE_UIT();
++  return render_frame_disconnect_callbacks_.Add(std::move(callback));
++}
++
+ void CefFrameHostImpl::SendJavaScript(const std::u16string& jsCode,
+                                       const std::string& scriptUrl,
+                                       int startLine) {
+@@ -567,6 +606,7 @@ void CefFrameHostImpl::DetachRenderFrame() {
+   DCHECK(render_frame_.is_bound());
+   render_frame_.ResetWithReason(
+       static_cast<uint32_t>(frame_util::ResetReason::kDetached), "Detached");
++  render_frame_disconnect_callbacks_.Notify();
+ }
+ 
+ void CefFrameHostImpl::MaybeAttach(
+@@ -664,6 +704,10 @@ void CefFrameHostImpl::OnRenderFrameDisconnect() {
+ 
+   // Reconnect, if any, will be triggered via FrameAttached().
+   render_frame_.reset();
++
++  // The renderer drops its video exports with this connection and does not
++  // restore them on reconnect.
++  render_frame_disconnect_callbacks_.Notify();
+ }
+ 
+ void CefFrameHostImpl::SendMessage(const std::string& name,
+diff --git libcef/browser/frame_host_impl.h libcef/browser/frame_host_impl.h
+index 0412716..ad19c73 100644
+--- libcef/browser/frame_host_impl.h
++++ libcef/browser/frame_host_impl.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/synchronization/lock.h"
+ #include "cef/include/cef_frame.h"
+@@ -110,6 +111,21 @@ class CefFrameHostImpl : public CefFrame, public cef::mojom::BrowserFrame {
+                       const std::string& scriptUrl,
+                       int startLine);
+ 
++  // DRAFT (VJDeck video export). See cef.mojom RenderFrame.
++  void ResolveVideoFrameSink(
++      uint64_t export_id,
++      const std::u16string& expression,
++      bool keep_submitting_offscreen,
++      cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback);
++  void ReleaseVideoExport(uint64_t export_id);
++
++  // DRAFT (VJDeck video export). |callback| runs each time the connection to
++  // the renderer frame ends: lost (the renderer may reconnect later) or
++  // detached by the browser. The renderer drops its video exports then.
++  // UI thread only.
++  base::CallbackListSubscription AddRenderFrameDisconnectCallback(
++      base::RepeatingClosure callback);
++
+   // Called from CefBrowserHostBase::DidStopLoading.
+   void MaybeSendDidStopLoading();
+ 
+@@ -209,6 +225,8 @@ class CefFrameHostImpl : public CefFrame, public cef::mojom::BrowserFrame {
+ 
+   mojo::Remote<cef::mojom::RenderFrame> render_frame_;
+ 
++  base::RepeatingClosureList render_frame_disconnect_callbacks_;
++
+   IMPLEMENT_REFCOUNTING(CefFrameHostImpl);
+ };
+ 
+diff --git libcef/browser/video_export/video_export_impl.cc libcef/browser/video_export/video_export_impl.cc
+new file mode 100644
+index 0000000..392504a
+--- /dev/null
++++ libcef/browser/video_export/video_export_impl.cc
+@@ -0,0 +1,684 @@
++// Copyright (c) 2026 The VJDeck contributors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// DRAFT (VJDeck): not compiled yet. See docs/design-video-frame-export.md in
++// vjdeck/cef. Frame handling mirrors osr/video_consumer_osr.cc.
++
++#include "cef/libcef/browser/video_export/video_export_impl.h"
++
++#include <algorithm>
++#include <limits>
++#include <utility>
++
++#include "base/task/thread_pool.h"
++#include "cef/libcef/browser/browser_host_base.h"
++#include "cef/libcef/browser/frame_host_impl.h"
++#include "components/viz/common/surfaces/video_capture_target.h"
++#include "components/viz/host/host_frame_sink_manager.h"
++#include "content/browser/compositor/surface_utils.h"
++#include "content/browser/gpu/gpu_data_manager_impl.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "media/base/limits.h"
++#include "media/capture/mojom/video_capture_buffer.mojom.h"
++#include "media/capture/mojom/video_capture_types.mojom.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom.h"
++
++namespace cef_video_export {
++
++namespace {
++
++// Largest frame delivered when the settings do not limit it.
++constexpr gfx::Size kDefaultMaxSize(7680, 4320);
++
++// Smallest frame the capturer may produce.
++constexpr gfx::Size kMinSize(2, 2);
++
++// The capturer clamps smaller periods to 1 ms (1000 fps). Rate is bounded by
++// the display that aggregates the video surface anyway.
++constexpr base::TimeDelta kNoRateLimit = base::Milliseconds(1);
++
++int ClampMaxDimension(int value, int default_value) {
++  if (value <= 0) {
++    return default_value;
++  }
++  return std::clamp(value, 2, media::limits::kMaxDimension);
++}
++
++std::atomic<uint64_t> g_next_export_id{1};
++
++}  // namespace
++
++// Keeps one captured frame alive. Done() goes back to viz when the last
++// reference is released, which returns the IOSurface to the capturer's pool.
++class FrameLease : public CefVideoFrameLease {
++ public:
++  FrameLease(scoped_refptr<base::SequencedTaskRunner> capture_task_runner,
++             media::mojom::VideoBufferHandlePtr data,
++             mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++                 callbacks,
++             int64_t capture_counter)
++      : capture_task_runner_(std::move(capture_task_runner)),
++        data_(std::move(data)),
++        callbacks_(std::move(callbacks)),
++        capture_counter_(capture_counter) {}
++
++  FrameLease(const FrameLease&) = delete;
++  FrameLease& operator=(const FrameLease&) = delete;
++
++  ~FrameLease() override {
++    // May run on any thread (e.g. a Metal completion handler). The remote must
++    // be bound on a sequence, so finish on the capture sequence. |data_| is
++    // released there too, after Done(), keeping the IOSurface reference until
++    // viz may reuse the buffer. If the task is skipped at shutdown the
++    // callbacks pipe closes, which viz also treats as Done().
++    capture_task_runner_->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](media::mojom::VideoBufferHandlePtr data,
++               mojo::PendingRemote<
++                   viz::mojom::FrameSinkVideoConsumerFrameCallbacks> callbacks) {
++              mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++                  remote(std::move(callbacks));
++              remote->Done();
++            },
++            std::move(data_), std::move(callbacks_)));
++  }
++
++  // CefVideoFrameLease methods:
++  int64_t GetCaptureCounter() override { return capture_counter_; }
++
++#if BUILDFLAG(IS_APPLE)
++  void* io_surface() const {
++    return data_->get_gpu_memory_buffer_handle().io_surface().get();
++  }
++#endif
++
++ private:
++  scoped_refptr<base::SequencedTaskRunner> capture_task_runner_;
++  media::mojom::VideoBufferHandlePtr data_;
++  mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++      callbacks_;
++  const int64_t capture_counter_;
++
++  IMPLEMENT_REFCOUNTING(FrameLease);
++};
++
++// Captures one target. Lives on the capture sequence; a new consumer (and
++// capturer) is created for every target so frames of different targets never
++// mix.
++class CaptureConsumer : public viz::mojom::FrameSinkVideoConsumer {
++ public:
++  CaptureConsumer(scoped_refptr<base::SequencedTaskRunner> capture_task_runner,
++                  CefRefPtr<CefVideoExportImpl> owner,
++                  uint64_t session,
++                  CefRefPtr<CefVideoExportHandler> handler,
++                  const CefVideoExportSettings& settings)
++      : capture_task_runner_(std::move(capture_task_runner)),
++        owner_(std::move(owner)),
++        session_(session),
++        handler_(std::move(handler)),
++        settings_(settings) {}
++
++  CaptureConsumer(const CaptureConsumer&) = delete;
++  CaptureConsumer& operator=(const CaptureConsumer&) = delete;
++
++  ~CaptureConsumer() override = default;
++
++  void Start(mojo::PendingRemote<viz::mojom::FrameSinkVideoCapturer> capturer,
++             const viz::FrameSinkId& frame_sink_id) {
++    if (stopped_) {
++      return;
++    }
++    capturer_.Bind(std::move(capturer));
++    // GPU process loss disconnects the capturer.
++    capturer_.set_disconnect_handler(base::BindOnce(
++        &CaptureConsumer::ReportFailure, base::Unretained(this)));
++
++    capturer_->SetFormat(media::PIXEL_FORMAT_ARGB);
++    capturer_->SetMinCapturePeriod(
++        settings_.min_frame_interval_us > 0
++            ? base::Microseconds(settings_.min_frame_interval_us)
++            : kNoRateLimit);
++    capturer_->SetMinSizeChangePeriod(base::TimeDelta());
++    capturer_->SetAnimationFpsLockIn(false, 0.0f);
++    capturer_->SetAutoThrottlingEnabled(false);
++    const gfx::Size max_size(
++        ClampMaxDimension(settings_.max_width, kDefaultMaxSize.width()),
++        ClampMaxDimension(settings_.max_height, kDefaultMaxSize.height()));
++    capturer_->SetResolutionConstraints(kMinSize, max_size,
++                                        /*use_fixed_aspect_ratio=*/false);
++    capturer_->ChangeTarget(viz::VideoCaptureTarget(frame_sink_id),
++                            /*sub_capture_version=*/0);
++    capturer_->Start(
++        receiver_.BindNewPipeAndPassRemote(),
++        viz::mojom::BufferFormatPreference::kPreferMappableSharedImage);
++  }
++
++  void RequestRefresh() {
++    if (capturer_ && !stopped_) {
++      capturer_->RequestRefreshFrame();
++    }
++  }
++
++  // Runs before deletion on the capture sequence. No frame reaches the handler
++  // afterwards; pending OnFrameCaptured messages are discarded with the
++  // receiver, which releases their buffers in viz.
++  void Shutdown() {
++    stopped_ = true;
++    if (capturer_) {
++      capturer_->Stop();
++    }
++    receiver_.reset();
++    capturer_.reset();
++    owner_ = nullptr;
++    handler_ = nullptr;
++  }
++
++ private:
++  // viz::mojom::FrameSinkVideoConsumer methods:
++  void OnFrameCaptured(
++      media::mojom::VideoBufferHandlePtr data,
++      media::mojom::VideoFrameInfoPtr info,
++      const gfx::Rect& content_rect,
++      mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
++          callbacks) override {
++    if (stopped_ || !handler_ || !data->is_gpu_memory_buffer_handle()) {
++      // Dropping |callbacks| unbound releases the buffer in viz.
++      return;
++    }
++
++    cef_accelerated_paint_info_t paint_info = {
++        sizeof(cef_accelerated_paint_info_t)};
++    // Same mapping as CefVideoConsumerOSR::OnFrameCaptured.
++    paint_info.format = info->pixel_format == media::PIXEL_FORMAT_ABGR
++                            ? CEF_COLOR_TYPE_RGBA_8888
++                            : CEF_COLOR_TYPE_BGRA_8888;
++
++    cef_accelerated_paint_info_common_t& extra = paint_info.extra;
++    extra.size = sizeof(cef_accelerated_paint_info_common_t);
++    extra.timestamp = info->timestamp.InMicroseconds();
++    extra.coded_size = {info->coded_size.width(), info->coded_size.height()};
++    extra.visible_rect = {info->visible_rect.x(), info->visible_rect.y(),
++                          info->visible_rect.width(),
++                          info->visible_rect.height()};
++    extra.content_rect = {content_rect.x(), content_rect.y(),
++                          content_rect.width(), content_rect.height()};
++    extra.has_capture_counter = info->metadata.capture.counter.has_value();
++    extra.capture_counter = info->metadata.capture.counter.value_or(0);
++    extra.has_source_size = info->metadata.capture.source_size.has_value();
++    if (extra.has_source_size) {
++      const gfx::Size size = info->metadata.capture.source_size.value();
++      extra.source_size = {size.width(), size.height()};
++    }
++    // TODO(vjdeck): expose info->metadata.reference_time (expected display
++    // time) and info->color_space if the app needs them.
++
++#if BUILDFLAG(IS_APPLE)
++    CefRefPtr<FrameLease> lease =
++        new FrameLease(capture_task_runner_, std::move(data),
++                       std::move(callbacks), extra.capture_counter);
++    paint_info.shared_texture_io_surface = lease->io_surface();
++    handler_->OnVideoFrame(owner_.get(), CefAcceleratedPaintInfo(paint_info),
++                           lease.get());
++#else
++    // TODO(vjdeck): Windows/Linux handles (see video_consumer_osr.cc). Until
++    // then the frame is dropped and its buffer released.
++#endif
++  }
++
++  void OnNewCaptureVersion(
++      const media::CaptureVersion& capture_version) override {}
++  void OnFrameWithEmptyRegionCapture() override {}
++  void OnStopped() override {
++    // Only reached when viz stops on its own (e.g. the first frame's buffer
++    // could not be allocated): Shutdown() resets the receiver before viz
++    // answers our own Stop().
++    ReportFailure();
++  }
++  void OnLog(const std::string& message) override {}
++
++  void ReportFailure() {
++    if (stopped_) {
++      return;
++    }
++    stopped_ = true;
++    CEF_POST_TASK(CEF_UIT, base::BindOnce(&CefVideoExportImpl::OnCaptureFailed,
++                                          owner_, session_));
++  }
++
++  scoped_refptr<base::SequencedTaskRunner> capture_task_runner_;
++  CefRefPtr<CefVideoExportImpl> owner_;
++  const uint64_t session_;
++  CefRefPtr<CefVideoExportHandler> handler_;
++  const CefVideoExportSettings settings_;
++  bool stopped_ = false;
++
++  mojo::Remote<viz::mojom::FrameSinkVideoCapturer> capturer_;
++  mojo::Receiver<viz::mojom::FrameSinkVideoConsumer> receiver_{this};
++};
++
++// Ends the export when its document goes away. UI thread only.
++class FrameObserver : public content::WebContentsObserver {
++ public:
++  FrameObserver(content::WebContents* web_contents,
++                content::GlobalRenderFrameHostId frame_id,
++                CefVideoExportImpl* owner)
++      : content::WebContentsObserver(web_contents),
++        frame_id_(frame_id),
++        owner_(owner) {}
++
++  // Safe to call from inside an observer method.
++  void StopObserving() { Observe(nullptr); }
++
++  void RenderFrameDeleted(content::RenderFrameHost* rfh) override {
++    if (rfh->GetGlobalId() == frame_id_) {
++      owner_->OnFrameGone();
++    }
++  }
++
++  void RenderFrameHostStateChanged(
++      content::RenderFrameHost* rfh,
++      content::RenderFrameHost::LifecycleState old_state,
++      content::RenderFrameHost::LifecycleState new_state) override {
++    // Covers documents that leave the active state without being deleted,
++    // e.g. a subframe whose page enters the back/forward cache.
++    if (rfh->GetGlobalId() == frame_id_ &&
++        old_state == content::RenderFrameHost::LifecycleState::kActive) {
++      owner_->OnFrameGone();
++    }
++  }
++
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    // A cross-document navigation that reuses the RenderFrameHost still
++    // destroys the document and its <video> elements.
++    if (handle->HasCommitted() && !handle->IsSameDocument() &&
++        handle->GetPreviousRenderFrameHostId() == frame_id_) {
++      owner_->OnFrameGone();
++    }
++  }
++
++  void WebContentsDestroyed() override { owner_->OnFrameGone(); }
++
++ private:
++  const content::GlobalRenderFrameHostId frame_id_;
++  // The owner outlives |this|: it deletes the observer in its destructor and
++  // stops observing when the export finishes.
++  const raw_ptr<CefVideoExportImpl> owner_;
++};
++
++}  // namespace cef_video_export
++
++using cef_video_export::CaptureConsumer;
++using cef_video_export::FrameObserver;
++
++// static
++CefRefPtr<CefVideoExport> CefVideoExportImpl::Create(
++    CefRefPtr<CefBrowserHostBase> browser,
++    CefRefPtr<CefFrameHostImpl> frame,
++    const CefString& element_expression,
++    const CefVideoExportSettings& settings,
++    CefRefPtr<CefVideoExportHandler> handler) {
++  CefRefPtr<CefVideoExportImpl> impl =
++      new CefVideoExportImpl(browser, frame, settings, handler);
++  const std::u16string expression = element_expression.ToString16();
++  if (CEF_CURRENTLY_ON_UIT()) {
++    impl->StartOnUIThread(expression);
++  } else {
++    CEF_POST_TASK(CEF_UIT, base::BindOnce(&CefVideoExportImpl::StartOnUIThread,
++                                          impl, expression));
++  }
++  return impl.get();
++}
++
++CefVideoExportImpl::CefVideoExportImpl(
++    CefRefPtr<CefBrowserHostBase> browser,
++    CefRefPtr<CefFrameHostImpl> frame,
++    const CefVideoExportSettings& settings,
++    CefRefPtr<CefVideoExportHandler> handler)
++    : browser_(std::move(browser)),
++      frame_(std::move(frame)),
++      settings_(settings),
++      handler_(std::move(handler)),
++      export_id_(cef_video_export::g_next_export_id++),
++      capture_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::TaskPriority::USER_BLOCKING,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})),
++      consumer_(nullptr, base::OnTaskRunnerDeleter(capture_task_runner_)) {}
++
++CefVideoExportImpl::~CefVideoExportImpl() {
++  CEF_REQUIRE_UIT();
++  DCHECK(!consumer_);
++}
++
++void CefVideoExportImpl::Stop() {
++  if (!CEF_CURRENTLY_ON_UIT()) {
++    CEF_POST_TASK(CEF_UIT,
++                  base::BindOnce(&CefVideoExportImpl::StopOnUIThread, this,
++                                 CEF_VIDEO_EXPORT_STATUS_STOPPED));
++    return;
++  }
++  StopOnUIThread(CEF_VIDEO_EXPORT_STATUS_STOPPED);
++}
++
++void CefVideoExportImpl::Retarget(const CefString& element_expression) {
++  // The C++ wrapper already rejects an empty string; direct C API callers
++  // reach this point.
++  if (element_expression.empty()) {
++    return;
++  }
++  // Posted also on the UI thread: Create() may have posted StartOnUIThread()
++  // from another thread, and a Retarget() that ran first would be overridden
++  // by the older expression of the start.
++  CEF_POST_TASK(CEF_UIT,
++                base::BindOnce(&CefVideoExportImpl::ResolveOnUIThread, this,
++                               element_expression.ToString16()));
++}
++
++void CefVideoExportImpl::RequestRefresh() {
++  if (!CEF_CURRENTLY_ON_UIT()) {
++    CEF_POST_TASK(CEF_UIT,
++                  base::BindOnce(&CefVideoExportImpl::RequestRefresh, this));
++    return;
++  }
++  if (consumer_) {
++    capture_task_runner_->PostTask(
++        FROM_HERE, base::BindOnce(&CaptureConsumer::RequestRefresh,
++                                  base::Unretained(consumer_.get())));
++  }
++}
++
++bool CefVideoExportImpl::IsActive() {
++  return active_;
++}
++
++void CefVideoExportImpl::OnFrameGone() {
++  CEF_REQUIRE_UIT();
++  StopOnUIThread(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE);
++}
++
++void CefVideoExportImpl::OnRenderFrameDisconnect() {
++  CEF_REQUIRE_UIT();
++  // Blocks a Retarget() that runs before the posted stop (e.g. called from
++  // CefFrameHandler::OnFrameDetached): it would be queued for the reconnect
++  // and run its script there before the release.
++  render_frame_disconnected_ = true;
++  // Runs inside CefFrameHostImpl teardown, so stop from a fresh task.
++  CEF_POST_TASK(CEF_UIT,
++                base::BindOnce(&CefVideoExportImpl::StopOnUIThread, this,
++                               CEF_VIDEO_EXPORT_STATUS_FRAME_GONE));
++}
++
++void CefVideoExportImpl::OnCaptureFailed(uint64_t session) {
++  CEF_REQUIRE_UIT();
++  if (session == capture_session_) {
++    StopOnUIThread(CEF_VIDEO_EXPORT_STATUS_CAPTURE_FAILED);
++  }
++}
++
++void CefVideoExportImpl::StartOnUIThread(const std::u16string& expression) {
++  CEF_REQUIRE_UIT();
++  if (!active_) {
++    return;
++  }
++  // Kept until the export finishes; see the class comment.
++  self_ref_ = this;
++
++  content::RenderFrameHost* rfh = frame_->GetRenderFrameHost();
++  content::WebContents* web_contents = browser_->GetWebContents();
++  if (!rfh || !web_contents || !rfh->IsActive()) {
++    StopOnUIThread(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE);
++    return;
++  }
++  // The capturer needs GPU compositing for its SharedImage pool (same check as
++  // CefRenderWidgetHostViewOSR before it creates its video consumer).
++  if (content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled()) {
++    StopOnUIThread(CEF_VIDEO_EXPORT_STATUS_CAPTURE_FAILED);
++    return;
++  }
++
++  frame_observer_ =
++      std::make_unique<FrameObserver>(web_contents, rfh->GetGlobalId(), this);
++  // The renderer keeps its export records (and the force-submit flag) only
++  // for the current CEF frame connection. Unretained: the subscription is
++  // reset in StopOnUIThread(), and |self_ref_| keeps |this| alive until then.
++  render_frame_disconnect_subscription_ =
++      frame_->AddRenderFrameDisconnectCallback(
++          base::BindRepeating(&CefVideoExportImpl::OnRenderFrameDisconnect,
++                              base::Unretained(this)));
++
++  if (settings_.keep_painting_when_hidden) {
++    // Page visibility becomes kHiddenButPainting while hidden: rendering and
++    // page-visibility media optimizations keep running, scripts still see
++    // "hidden".
++    hidden_capturer_count_ = web_contents->IncrementCapturerCount(
++        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
++        /*is_activity=*/false);
++  }
++
++  ResolveOnUIThread(expression);
++}
++
++void CefVideoExportImpl::ResolveOnUIThread(const std::u16string& expression) {
++  CEF_REQUIRE_UIT();
++  if (!active_ || render_frame_disconnected_) {
++    return;
++  }
++  const uint32_t generation = ++resolve_generation_;
++  // The callback is dropped without running if the frame is detached before
++  // the request reaches the renderer, or if the connection closes; report
++  // that as FRAME_GONE.
++  // Bound weakly: a renderer that never answers must not keep a finished
++  // export (and its browser, frame and handler) alive.
++  auto callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      base::BindOnce(&CefVideoExportImpl::OnResolved,
++                     resolve_weak_factory_.GetWeakPtr(), generation),
++      static_cast<int32_t>(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE),
++      std::optional<viz::FrameSinkId>(), gfx::Size());
++  frame_->ResolveVideoFrameSink(export_id_, expression,
++                                settings_.keep_submitting_when_offscreen != 0,
++                                std::move(callback));
++}
++
++void CefVideoExportImpl::OnResolved(
++    uint32_t generation,
++    int32_t status,
++    const std::optional<viz::FrameSinkId>& frame_sink_id,
++    const gfx::Size& natural_size) {
++  CEF_REQUIRE_UIT();
++  // The renderer handles requests for |export_id_| in order, so a newer
++  // Retarget() or Stop() has already replaced or released this result there.
++  if (!active_ || generation != resolve_generation_) {
++    return;
++  }
++
++  if (status == CEF_VIDEO_EXPORT_STATUS_FRAME_GONE) {
++    // May run re-entrantly from mojo or CefFrameHostImpl teardown when the
++    // callback is dropped, so stop from a fresh task.
++    CEF_POST_TASK(CEF_UIT,
++                  base::BindOnce(&CefVideoExportImpl::StopOnUIThread, this,
++                                 CEF_VIDEO_EXPORT_STATUS_FRAME_GONE));
++    return;
++  }
++
++  if (status != CEF_VIDEO_EXPORT_STATUS_STARTED || !frame_sink_id) {
++    // The renderer already dropped the previous element for |export_id_|.
++    // Stop capturing it as well so the app never sees the old video after a
++    // failed Retarget().
++    // Only pausing statuses may come from the (untrusted) renderer.
++    const bool pausing_status =
++        status == CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO ||
++        status == CEF_VIDEO_EXPORT_STATUS_NO_SURFACE ||
++        status == CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET;
++    const auto reported =
++        pausing_status ? static_cast<cef_video_export_status_t>(status)
++                       : CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET;
++    SwitchTarget(std::nullopt, reported, gfx::Size());
++    return;
++  }
++
++  if (!IsValidVideoFrameSink(*frame_sink_id)) {
++    frame_->ReleaseVideoExport(export_id_);
++    SwitchTarget(std::nullopt, CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET,
++                 gfx::Size());
++    return;
++  }
++
++  SwitchTarget(*frame_sink_id, CEF_VIDEO_EXPORT_STATUS_STARTED, natural_size);
++}
++
++bool CefVideoExportImpl::IsValidVideoFrameSink(
++    const viz::FrameSinkId& frame_sink_id) const {
++  // The renderer is not trusted. Its embedded frame sinks (video, offscreen
++  // canvas) use the renderer's client id, which is also the client id of its
++  // widgets (RenderWidgetHostImpl), and sink ids above INT32_MAX
++  // (EmbeddedFrameSinkProviderImpl::RegisterEmbeddedFrameSink).
++  //
++  // This only limits capture to embedded sinks of the frame's own renderer
++  // process. It does not prove that the sink belongs to this frame or is a
++  // video: a compromised renderer could name another embedded sink of the
++  // same process (a canvas, or a video of another page sharing the process)
++  // and have the client receive it. Accepted for this experimental API; see
++  // the residual-risk notes in vjdeck/cef docs/design-video-frame-export.md.
++  content::RenderFrameHost* rfh = frame_->GetRenderFrameHost();
++  if (!rfh || !frame_sink_id.is_valid()) {
++    return false;
++  }
++  const viz::FrameSinkId& widget_id =
++      rfh->GetRenderWidgetHost()->GetFrameSinkId();
++  return frame_sink_id.client_id() == widget_id.client_id() &&
++         frame_sink_id.sink_id() >
++             static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
++}
++
++void CefVideoExportImpl::SwitchTarget(
++    std::optional<viz::FrameSinkId> frame_sink_id,
++    cef_video_export_status_t status,
++    const gfx::Size& natural_size) {
++  CEF_REQUIRE_UIT();
++  if (frame_sink_id && consumer_ && *frame_sink_id == current_frame_sink_id_) {
++    // Same surface (e.g. Retarget() found the same element): keep capturing.
++    NotifyStatus(status, natural_size);
++    return;
++  }
++
++  const uint64_t session = ++capture_session_;
++  current_frame_sink_id_ = frame_sink_id.value_or(viz::FrameSinkId());
++  ShutDownConsumer(
++      base::BindOnce(&CefVideoExportImpl::OnPreviousConsumerShutDown, this,
++                     session, status, natural_size));
++}
++
++void CefVideoExportImpl::OnPreviousConsumerShutDown(
++    uint64_t session,
++    cef_video_export_status_t status,
++    const gfx::Size& natural_size) {
++  CEF_REQUIRE_UIT();
++  if (!active_ || session != capture_session_ || render_frame_disconnected_) {
++    // Superseded by a newer switch or by Stop(), which report instead, or the
++    // posted FRAME_GONE stop is about to.
++    return;
++  }
++  NotifyStatus(status, natural_size);
++  // The handler may have called Stop() or triggered another switch.
++  if (status == CEF_VIDEO_EXPORT_STATUS_STARTED) {
++    StartCapture(session);
++  }
++}
++
++void CefVideoExportImpl::StartCapture(uint64_t session) {
++  CEF_REQUIRE_UIT();
++  if (!active_ || session != capture_session_ ||
++      !current_frame_sink_id_.is_valid()) {
++    return;
++  }
++  DCHECK(!consumer_);
++
++  mojo::PendingRemote<viz::mojom::FrameSinkVideoCapturer> capturer;
++  content::GetHostFrameSinkManager()->CreateVideoCapturer(
++      capturer.InitWithNewPipeAndPassReceiver());
++
++  consumer_ =
++      std::unique_ptr<CaptureConsumer, base::OnTaskRunnerDeleter>(
++          new CaptureConsumer(capture_task_runner_, this, session, handler_,
++                              settings_),
++          base::OnTaskRunnerDeleter(capture_task_runner_));
++  capture_task_runner_->PostTask(
++      FROM_HERE,
++      base::BindOnce(&CaptureConsumer::Start, base::Unretained(consumer_.get()),
++                     std::move(capturer), current_frame_sink_id_));
++}
++
++void CefVideoExportImpl::ShutDownConsumer(base::OnceClosure reply) {
++  CEF_REQUIRE_UIT();
++  // Moving also moves the OnTaskRunnerDeleter: |previous| is deleted on the
++  // capture sequence after Shutdown() when it goes out of scope here.
++  auto previous = std::move(consumer_);
++  base::OnceClosure shutdown = base::DoNothing();
++  if (previous) {
++    shutdown = base::BindOnce(&CaptureConsumer::Shutdown,
++                              base::Unretained(previous.get()));
++  }
++  // The capture sequence is FIFO, so |reply| also runs after any shutdown that
++  // was posted earlier.
++  capture_task_runner_->PostTaskAndReply(FROM_HERE, std::move(shutdown),
++                                         std::move(reply));
++}
++
++void CefVideoExportImpl::StopOnUIThread(cef_video_export_status_t status) {
++  CEF_REQUIRE_UIT();
++  if (!active_.exchange(false)) {
++    return;
++  }
++  ++resolve_generation_;
++  ++capture_session_;
++  resolve_weak_factory_.InvalidateWeakPtrs();
++
++  // Ordered after any pending ResolveVideoFrameSink for |export_id_| on the
++  // renderer side. Not sent once the frame is gone: the renderer clears its
++  // exports on detach. While the connection is down it waits for the
++  // reconnect and is then a no-op, as the renderer dropped its records.
++  if (frame_->GetRenderFrameHost()) {
++    frame_->ReleaseVideoExport(export_id_);
++  }
++  current_frame_sink_id_ = viz::FrameSinkId();
++  hidden_capturer_count_.RunAndReset();
++  if (frame_observer_) {
++    // May be inside an observer method; deleted with |this|.
++    frame_observer_->StopObserving();
++  }
++  render_frame_disconnect_subscription_ = base::CallbackListSubscription();
++
++  ShutDownConsumer(
++      base::BindOnce(&CefVideoExportImpl::OnStopped, this, status));
++  // Last: |self_ref_| may be the only other reference (e.g. when called from
++  // FrameObserver after the client released the export). The posted reply
++  // keeps |this| alive until the final status is reported.
++  self_ref_ = nullptr;
++}
++
++void CefVideoExportImpl::OnStopped(cef_video_export_status_t status) {
++  CEF_REQUIRE_UIT();
++  NotifyStatus(status, gfx::Size());
++  // Nothing uses these after the final status. Dropping them breaks cycles
++  // such as handler -> export -> handler when the client keeps the export.
++  handler_ = nullptr;
++  frame_ = nullptr;
++  browser_ = nullptr;
++}
++
++void CefVideoExportImpl::NotifyStatus(cef_video_export_status_t status,
++                                      const gfx::Size& natural_size) {
++  CEF_REQUIRE_UIT();
++  if (handler_) {
++    handler_->OnVideoExportStatus(
++        this, status, CefSize(natural_size.width(), natural_size.height()));
++  }
++}
+diff --git libcef/browser/video_export/video_export_impl.h libcef/browser/video_export/video_export_impl.h
+new file mode 100644
+index 0000000..db036a4
+--- /dev/null
++++ libcef/browser/video_export/video_export_impl.h
+@@ -0,0 +1,149 @@
++// Copyright (c) 2026 The VJDeck contributors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// DRAFT (VJDeck): not compiled yet. See docs/design-video-frame-export.md in
++// vjdeck/cef.
++
++#ifndef CEF_LIBCEF_BROWSER_VIDEO_EXPORT_VIDEO_EXPORT_IMPL_H_
++#define CEF_LIBCEF_BROWSER_VIDEO_EXPORT_VIDEO_EXPORT_IMPL_H_
++
++#include <atomic>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cef/include/cef_browser.h"
++#include "cef/include/cef_video_export.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "components/viz/common/surfaces/frame_sink_id.h"
++#include "ui/gfx/geometry/size.h"
++
++class CefBrowserHostBase;
++class CefFrameHostImpl;
++
++namespace cef_video_export {
++class CaptureConsumer;
++class FrameObserver;
++}  // namespace cef_video_export
++
++// Exports the frames of one <video> element by capturing the video's own
++// viz CompositorFrameSink with a FrameSinkVideoCapturer (the same capturer
++// CEF uses for OSR shared textures, see osr/video_consumer_osr.cc).
++//
++// Threads: public methods may be called on any thread and hop to the UI
++// thread. Retarget() always posts, so it never overtakes the start that
++// Create() posted from another thread. Each capture target gets its own capturer and consumer on a
++// dedicated capture sequence, so frames never wait for the UI thread (VJDeck
++// runs CEF with an external message pump on its main thread).
++//
++// Ordering: a status change that switches or ends the target is reported only
++// after the previous consumer has shut down on the capture sequence, so no
++// frame of an earlier target reaches the handler after a later status, and
++// no frame at all after the final status.
++//
++// Lifetime: an active export keeps itself alive (|self_ref_|) until it
++// finishes (Stop(), frame gone, capture failure). The renderer side is keyed
++// by |export_id_|, so cleanup never depends on this object being alive.
++class CefVideoExportImpl : public CefVideoExport {
++ public:
++  static CefRefPtr<CefVideoExport> Create(
++      CefRefPtr<CefBrowserHostBase> browser,
++      CefRefPtr<CefFrameHostImpl> frame,
++      const CefString& element_expression,
++      const CefVideoExportSettings& settings,
++      CefRefPtr<CefVideoExportHandler> handler);
++
++  CefVideoExportImpl(const CefVideoExportImpl&) = delete;
++  CefVideoExportImpl& operator=(const CefVideoExportImpl&) = delete;
++
++  // Public for BrowserThread::DeleteOnUIThread (see thread_util.h).
++  ~CefVideoExportImpl() override;
++
++  // CefVideoExport methods:
++  void Stop() override;
++  void Retarget(const CefString& element_expression) override;
++  void RequestRefresh() override;
++  bool IsActive() override;
++
++  // Called on the UI thread by FrameObserver.
++  void OnFrameGone();
++
++  // Called on the UI thread when the CEF connection to the renderer frame
++  // ends. The renderer drops its export records then, also if it reconnects.
++  void OnRenderFrameDisconnect();
++
++  // Called on the UI thread when the capturer of |session| stopped on its own
++  // (buffer allocation failure, GPU process loss).
++  void OnCaptureFailed(uint64_t session);
++
++ private:
++  CefVideoExportImpl(CefRefPtr<CefBrowserHostBase> browser,
++                     CefRefPtr<CefFrameHostImpl> frame,
++                     const CefVideoExportSettings& settings,
++                     CefRefPtr<CefVideoExportHandler> handler);
++
++  void StartOnUIThread(const std::u16string& expression);
++  void ResolveOnUIThread(const std::u16string& expression);
++  void OnResolved(uint32_t generation,
++                  int32_t status,
++                  const std::optional<viz::FrameSinkId>& frame_sink_id,
++                  const gfx::Size& natural_size);
++  bool IsValidVideoFrameSink(const viz::FrameSinkId& frame_sink_id) const;
++
++  // Switches to |frame_sink_id| (or to no target) and reports |status| once
++  // the previous consumer has shut down.
++  void SwitchTarget(std::optional<viz::FrameSinkId> frame_sink_id,
++                    cef_video_export_status_t status,
++                    const gfx::Size& natural_size);
++  void OnPreviousConsumerShutDown(uint64_t session,
++                                  cef_video_export_status_t status,
++                                  const gfx::Size& natural_size);
++  void StartCapture(uint64_t session);
++
++  // Moves |consumer_| out, shuts it down on the capture sequence and runs
++  // |reply| on the UI thread afterwards. Also orders |reply| after any
++  // shutdown posted earlier.
++  void ShutDownConsumer(base::OnceClosure reply);
++
++  void StopOnUIThread(cef_video_export_status_t status);
++  void OnStopped(cef_video_export_status_t status);
++  void NotifyStatus(cef_video_export_status_t status,
++                    const gfx::Size& natural_size);
++
++  // UI thread state.
++  CefRefPtr<CefBrowserHostBase> browser_;
++  CefRefPtr<CefFrameHostImpl> frame_;
++  const CefVideoExportSettings settings_;
++  CefRefPtr<CefVideoExportHandler> handler_;
++  const uint64_t export_id_;
++  uint32_t resolve_generation_ = 0;
++  uint64_t capture_session_ = 0;
++  // Set when the frame connection ended; the FRAME_GONE stop is posted. No
++  // new request may be queued for the reconnect in between.
++  bool render_frame_disconnected_ = false;
++  viz::FrameSinkId current_frame_sink_id_;
++  base::ScopedClosureRunner hidden_capturer_count_;
++  std::unique_ptr<cef_video_export::FrameObserver> frame_observer_;
++  base::CallbackListSubscription render_frame_disconnect_subscription_;
++  CefRefPtr<CefVideoExportImpl> self_ref_;
++
++  // Capture sequence objects (deleted on that sequence).
++  scoped_refptr<base::SequencedTaskRunner> capture_task_runner_;
++  std::unique_ptr<cef_video_export::CaptureConsumer, base::OnTaskRunnerDeleter>
++      consumer_;
++
++  std::atomic<bool> active_{true};
++
++  // For OnResolved() only; invalidated when the export finishes.
++  base::WeakPtrFactory<CefVideoExportImpl> resolve_weak_factory_{this};
++
++  IMPLEMENT_REFCOUNTING_DELETE_ON_UIT(CefVideoExportImpl);
++};
++
++#endif  // CEF_LIBCEF_BROWSER_VIDEO_EXPORT_VIDEO_EXPORT_IMPL_H_
+diff --git libcef/common/mojom/BUILD.gn libcef/common/mojom/BUILD.gn
+index e75013d..229b73d 100644
+--- libcef/common/mojom/BUILD.gn
++++ libcef/common/mojom/BUILD.gn
+@@ -14,6 +14,7 @@ mojom("mojom") {
+     "//mojo/public/mojom/base",
+     "//services/network/public/mojom:cookies_mojom",
+     "//services/network/public/mojom:url_loader_base",
++    "//services/viz/public/mojom",
+     "//third_party/blink/public/mojom:mojom_platform",
+     "//ui/gfx/geometry/mojom",
+     "//url/mojom:url_mojom_gurl",
+diff --git libcef/common/mojom/cef.mojom libcef/common/mojom/cef.mojom
+index 46aa48d..74b00b9 100644
+--- libcef/common/mojom/cef.mojom
++++ libcef/common/mojom/cef.mojom
+@@ -9,6 +9,7 @@ import "mojo/public/mojom/base/string16.mojom";
+ import "mojo/public/mojom/base/values.mojom";
+ import "services/network/public/mojom/site_for_cookies.mojom";
+ import "services/network/public/mojom/url_request.mojom";
++import "services/viz/public/mojom/compositing/frame_sink_id.mojom";
+ import "third_party/blink/public/mojom/loader/referrer.mojom";
+ import "third_party/blink/public/mojom/tokens/tokens.mojom";
+ import "ui/gfx/geometry/mojom/geometry.mojom";
+@@ -82,6 +83,24 @@ interface RenderFrame {
+   // Move or resize of the renderer's containing window has started. Used on
+   // Windows and Linux with the Alloy runtime.
+   MoveOrResizeStarted();
++
++  // DRAFT (VJDeck video export). Evaluates |expression| in the frame's main
++  // world. If it returns a connected HTMLVideoElement of this frame's
++  // document whose player uses a surface layer, replies with the FrameSinkId
++  // of the video's own CompositorFrameSink and the video's natural size, and
++  // records the element for |export_id| (replacing the previous one, also on
++  // failure). While recorded with |keep_submitting_offscreen|, the player
++  // keeps submitting frames when it is not drawn. |status| is a
++  // cef_video_export_status_t value.
++  ResolveVideoFrameSink(uint64 export_id,
++                        mojo_base.mojom.String16 expression,
++                        bool keep_submitting_offscreen) =>
++      (int32 status, viz.mojom.FrameSinkId? frame_sink_id,
++       gfx.mojom.Size natural_size);
++
++  // DRAFT (VJDeck video export). Forgets the element recorded for
++  // |export_id|. Handled in order after pending ResolveVideoFrameSink calls.
++  ReleaseVideoExport(uint64 export_id);
+ };
+ 
+ // Interface for communicating with a frame in the browser process.
+diff --git libcef/renderer/blink_glue.cc libcef/renderer/blink_glue.cc
+index f6bf90e..db6981a 100644
+--- libcef/renderer/blink_glue.cc
++++ libcef/renderer/blink_glue.cc
+@@ -29,6 +29,7 @@
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
++#include "third_party/blink/renderer/core/html/media/html_video_element.h"
+ #include "third_party/blink/renderer/core/loader/frame_load_request.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/script/classic_script.h"
+@@ -193,6 +194,15 @@ bool IsTextControlElement(const blink::WebElement& element) {
+   return web_element->IsTextControl();
+ }
+ 
++blink::WebMediaPlayer* GetVideoElementPlayer(const blink::WebElement& element) {
++  if (element.IsNull()) {
++    return nullptr;
++  }
++  const auto* video = blink::DynamicTo<blink::HTMLVideoElement>(
++      element.ConstUnwrap<blink::Element>());
++  return video ? video->GetWebMediaPlayer() : nullptr;
++}
++
+ v8::Local<v8::Value> ExecuteV8ScriptAndReturnValue(
+     const blink::WebString& source,
+     const blink::WebString& source_url,
+diff --git libcef/renderer/blink_glue.h libcef/renderer/blink_glue.h
+index 0484029..39d2986 100644
+--- libcef/renderer/blink_glue.h
++++ libcef/renderer/blink_glue.h
+@@ -17,6 +17,7 @@
+ #include "v8/include/v8.h"
+ 
+ namespace blink {
++class WebMediaPlayer;
+ class WebElement;
+ class WebLocalFrame;
+ class WebNode;
+@@ -49,6 +50,12 @@ BLINK_EXPORT bool SetNodeValue(blink::WebNode& node,
+ 
+ BLINK_EXPORT bool IsTextControlElement(const blink::WebElement& element);
+ 
++// DRAFT (VJDeck video export). Returns the media player of |element| if it is
++// an HTMLVideoElement with a player, otherwise nullptr. The pointer is only
++// valid for the current task.
++BLINK_EXPORT blink::WebMediaPlayer* GetVideoElementPlayer(
++    const blink::WebElement& element);
++
+ BLINK_EXPORT v8::MaybeLocal<v8::Value> CallV8Function(
+     v8::Local<v8::Context> context,
+     v8::Local<v8::Function> function,
+diff --git libcef/renderer/frame_impl.cc libcef/renderer/frame_impl.cc
+index d5899d1..424e946 100644
+--- libcef/renderer/frame_impl.cc
++++ libcef/renderer/frame_impl.cc
+@@ -35,6 +35,7 @@
+ #include "cef/libcef/renderer/thread_util.h"
+ #include "cef/libcef/renderer/v8_impl.h"
+ #include "content/renderer/render_frame_impl.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
+ #include "third_party/blink/public/platform/web_data.h"
+ #include "third_party/blink/public/platform/web_string.h"
+@@ -42,6 +43,8 @@
+ #include "third_party/blink/public/web/blink.h"
+ #include "third_party/blink/public/web/web_document.h"
+ #include "third_party/blink/public/web/web_document_loader.h"
++#include "third_party/blink/public/platform/web_media_player.h"
++#include "third_party/blink/public/web/web_element.h"
+ #include "third_party/blink/public/web/web_frame_content_dumper.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ #include "third_party/blink/public/web/web_navigation_control.h"
+@@ -404,11 +407,19 @@ void CefFrameImpl::OnDraggableRegionsChanged() {
+ void CefFrameImpl::OnContextCreated(v8::Local<v8::Context> context) {
+   context_created_ = true;
+ 
++  // Queued actions may run page script (e.g. ResolveVideoFrameSink), which
++  // can detach this frame: OnDetached() then clears the queue and may release
++  // the last reference to |this|.
++  CefRefPtr<CefFrameImpl> self = this;
++
+   CHECK(frame_);
+   while (!queued_context_actions_.empty()) {
+-    auto& action = queued_context_actions_.front();
+-    std::move(action.second).Run(frame_);
++    auto action = std::move(queued_context_actions_.front());
+     queued_context_actions_.pop();
++    std::move(action.second).Run(frame_);
++    if (!frame_) {
++      return;
++    }
+   }
+ 
+   execution_context_lifecycle_state_observer_ =
+@@ -429,6 +440,9 @@ void CefFrameImpl::OnDetached() {
+   browser_->FrameDetached(frame_);
+   frame_ = nullptr;
+ 
++  // The document and its players are gone; drop the element references.
++  exported_videos_.clear();
++
+   OnDisconnect(DisconnectReason::DETACHED, 0, std::string(), MOJO_RESULT_OK);
+ 
+   browser_ = nullptr;
+@@ -649,6 +663,12 @@ void CefFrameImpl::OnDisconnect(DisconnectReason reason,
+   receiver_.reset();
+   browser_connection_state_ = ConnectionState::DISCONNECTED;
+ 
++  // Video exports belong to this browser connection. The browser ends them
++  // with FRAME_GONE when the connection ends (CefFrameHostImpl::
++  // OnRenderFrameDisconnect/DetachRenderFrame) and does not restore them on
++  // reconnect.
++  ReleaseAllVideoExports();
++
+   // True if the frame was previously bound/connected and then intentionally
+   // detached (Receiver::ResetWithReason called) from the browser process side.
+   const bool connected_and_intentionally_detached =
+@@ -885,6 +905,172 @@ void CefFrameImpl::SendJavaScript(const std::u16string& jsCode,
+           jsCode, scriptUrl));
+ }
+ 
++void CefFrameImpl::ResolveVideoFrameSink(
++    uint64_t export_id,
++    const std::u16string& expression,
++    bool keep_submitting_offscreen,
++    cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback) {
++  // ExecuteOnLocalFrame drops the action when the frame is detached, and mojo
++  // requires the reply to run while the pipe is open.
++  callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      std::move(callback),
++      static_cast<int32_t>(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE),
++      std::optional<viz::FrameSinkId>(), gfx::Size());
++  ExecuteOnLocalFrame(
++      __FUNCTION__,
++      base::BindOnce(&CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame,
++                     weak_ptr_factory_.GetWeakPtr(), video_export_epoch_,
++                     export_id, expression, keep_submitting_offscreen,
++                     std::move(callback)));
++}
++
++void CefFrameImpl::ReleaseVideoExport(uint64_t export_id) {
++  // Same queue as ResolveVideoFrameSink, so a release never overtakes a
++  // pending resolve for the same export.
++  ExecuteOnLocalFrame(
++      __FUNCTION__,
++      base::BindOnce(&CefFrameImpl::ReleaseVideoExportOnLocalFrame,
++                     weak_ptr_factory_.GetWeakPtr(), export_id));
++}
++
++void CefFrameImpl::ResolveVideoFrameSinkOnLocalFrame(
++    uint64_t epoch,
++    uint64_t export_id,
++    const std::u16string& expression,
++    bool keep_submitting_offscreen,
++    cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback,
++    blink::WebLocalFrame* frame) {
++  // The browser connection that sent this request is gone (the request was
++  // queued until the script context existed). Don't run its script.
++  if (frame_ != frame || epoch != video_export_epoch_) {
++    std::move(callback).Run(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE, std::nullopt,
++                            gfx::Size());
++    return;
++  }
++
++  // The script may detach this frame, which can release the last reference
++  // to |this| (see OnDetached).
++  CefRefPtr<CefFrameImpl> self = this;
++
++  v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
++  v8::HandleScope handle_scope(isolate);
++  v8::Local<v8::Context> context = frame->MainWorldScriptContext();
++  v8::Context::Scope context_scope(context);
++
++  v8::Local<v8::Value> value = frame->ExecuteScriptAndReturnValue(
++      blink::WebScriptSource(blink::WebString::FromUtf16(expression)));
++
++  if (frame_ != frame || epoch != video_export_epoch_) {
++    // Detached or disconnected while the script ran (|exported_videos_| was
++    // cleared). Nothing may be recorded for it.
++    std::move(callback).Run(CEF_VIDEO_EXPORT_STATUS_FRAME_GONE, std::nullopt,
++                            gfx::Size());
++    return;
++  }
++
++  int32_t status = CEF_VIDEO_EXPORT_STATUS_STARTED;
++  std::optional<viz::FrameSinkId> frame_sink_id;
++  gfx::Size natural_size;
++
++  blink::WebElement element =
++      value.IsEmpty() ? blink::WebElement()
++                      : blink::WebElement::FromV8Value(isolate, value);
++  blink::WebMediaPlayer* player = nullptr;
++  if (element.IsNull()) {
++    status = CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO;
++  } else if (!element.IsConnected() ||
++             element.GetDocument().GetFrame() != frame) {
++    // Only elements of this frame's document, not e.g. a video of a
++    // same-origin iframe that the expression reached.
++    status = CEF_VIDEO_EXPORT_STATUS_INVALID_TARGET;
++  } else if (!(player = blink_glue::GetVideoElementPlayer(element))) {
++    status = CEF_VIDEO_EXPORT_STATUS_NOT_A_VIDEO;
++  } else {
++    const std::optional<viz::SurfaceId> surface_id = player->GetSurfaceId();
++    if (!surface_id || !surface_id->is_valid()) {
++      status = CEF_VIDEO_EXPORT_STATUS_NO_SURFACE;
++    } else {
++      frame_sink_id = surface_id->frame_sink_id();
++      natural_size = player->NaturalSize();
++    }
++  }
++
++  // A new request for |export_id| replaces the previous one, also when it
++  // fails. Update the map first, then the players, so a player that stays
++  // exported never sees its flag toggle.
++  std::optional<ExportedVideo> previous;
++  if (auto it = exported_videos_.find(export_id);
++      it != exported_videos_.end()) {
++    previous = std::move(it->second);
++    exported_videos_.erase(it);
++  }
++  if (frame_sink_id) {
++    exported_videos_[export_id] = {*frame_sink_id, element,
++                                   keep_submitting_offscreen};
++  }
++  if (previous &&
++      (!frame_sink_id || previous->frame_sink_id != *frame_sink_id)) {
++    UpdateVideoForceSubmit(previous->frame_sink_id, previous->element);
++  }
++  if (frame_sink_id) {
++    UpdateVideoForceSubmit(*frame_sink_id, element);
++  }
++
++  std::move(callback).Run(status, frame_sink_id, natural_size);
++}
++
++void CefFrameImpl::ReleaseVideoExportOnLocalFrame(uint64_t export_id,
++                                                  blink::WebLocalFrame* frame) {
++  auto it = exported_videos_.find(export_id);
++  if (it == exported_videos_.end()) {
++    return;
++  }
++  ExportedVideo video = std::move(it->second);
++  exported_videos_.erase(it);
++  UpdateVideoForceSubmit(video.frame_sink_id, video.element);
++}
++
++void CefFrameImpl::UpdateVideoForceSubmit(
++    const viz::FrameSinkId& frame_sink_id,
++    const blink::WebElement& element) {
++  blink::WebMediaPlayer* player = blink_glue::GetVideoElementPlayer(element);
++  if (!player) {
++    return;
++  }
++  // The element may have a new player (new media) by now. Only touch the
++  // player that owns |frame_sink_id|; an old player is gone with its media.
++  const std::optional<viz::SurfaceId> surface_id = player->GetSurfaceId();
++  if (!surface_id || surface_id->frame_sink_id() != frame_sink_id) {
++    return;
++  }
++  // Several exports may capture the same video. Keep submitting while any of
++  // them asks for it.
++  bool force_submit = false;
++  for (const auto& [id, video] : exported_videos_) {
++    if (video.frame_sink_id == frame_sink_id &&
++        video.keep_submitting_offscreen) {
++      force_submit = true;
++      break;
++    }
++  }
++  // Requires the vjdeck_video_export Chromium patch. No-op if unchanged.
++  player->SetForceSubmitForExternalCapture(force_submit);
++}
++
++void CefFrameImpl::ReleaseAllVideoExports() {
++  ++video_export_epoch_;
++  if (exported_videos_.empty()) {
++    return;
++  }
++  auto videos = std::move(exported_videos_);
++  exported_videos_.clear();
++  for (const auto& [id, video] : videos) {
++    // Recomputed against the now empty map: clears the flag on players that
++    // are still alive (e.g. a page kept in the bfcache).
++    UpdateVideoForceSubmit(video.frame_sink_id, video.element);
++  }
++}
++
+ void CefFrameImpl::LoadRequest(cef::mojom::RequestParamsPtr params) {
+   ExecuteOnLocalFrame(
+       __FUNCTION__,
+diff --git libcef/renderer/frame_impl.h libcef/renderer/frame_impl.h
+index 21fced6..29b9561 100644
+--- libcef/renderer/frame_impl.h
++++ libcef/renderer/frame_impl.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <queue>
++#include <map>
+ #include <string>
+ 
+ #include "base/memory/weak_ptr.h"
+@@ -14,6 +15,8 @@
+ #include "cef/include/cef_frame.h"
+ #include "cef/include/cef_v8.h"
+ #include "cef/libcef/common/mojom/cef.mojom.h"
++#include "components/viz/common/surfaces/frame_sink_id.h"
++#include "third_party/blink/public/web/web_element.h"
+ #include "cef/libcef/renderer/blink_glue.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+@@ -163,6 +166,26 @@ class CefFrameImpl
+   void LoadRequest(cef::mojom::RequestParamsPtr params) override;
+   void DidStopLoading() override;
+   void MoveOrResizeStarted() override;
++  void ResolveVideoFrameSink(
++      uint64_t export_id,
++      const std::u16string& expression,
++      bool keep_submitting_offscreen,
++      cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback) override;
++  void ReleaseVideoExport(uint64_t export_id) override;
++
++  // DRAFT (VJDeck video export) helpers, run on the local frame.
++  void ResolveVideoFrameSinkOnLocalFrame(
++      uint64_t epoch,
++      uint64_t export_id,
++      const std::u16string& expression,
++      bool keep_submitting_offscreen,
++      cef::mojom::RenderFrame::ResolveVideoFrameSinkCallback callback,
++      blink::WebLocalFrame* frame);
++  void ReleaseVideoExportOnLocalFrame(uint64_t export_id,
++                                      blink::WebLocalFrame* frame);
++  void UpdateVideoForceSubmit(const viz::FrameSinkId& frame_sink_id,
++                              const blink::WebElement& element);
++  void ReleaseAllVideoExports();
+ 
+   // blink_glue::CefExecutionContextLifecycleStateObserver methods:
+   void ContextLifecycleStateChanged(
+@@ -173,6 +196,18 @@ class CefFrameImpl
+   const std::string frame_debug_str_;
+ 
+   bool did_commit_provisional_load_ = false;
++
++  // DRAFT (VJDeck video export). Video elements resolved for each export,
++  // keyed by the browser's export id. Cleared on detach.
++  struct ExportedVideo {
++    viz::FrameSinkId frame_sink_id;
++    blink::WebElement element;
++    bool keep_submitting_offscreen = false;
++  };
++  std::map<uint64_t, ExportedVideo> exported_videos_;
++  // Incremented when the browser connection drops; requests sent over an
++  // older connection are not recorded.
++  uint64_t video_export_epoch_ = 0;
+   bool did_initialize_script_context_ = false;
+ 
+   bool context_created_ = false;
+diff --git patch/patch.cfg patch/patch.cfg
+index a406398..ee25641 100644
+--- patch/patch.cfg
++++ patch/patch.cfg
+@@ -934,5 +934,13 @@ patches = [
+     # https://chromium-review.googlesource.com/c/chromium/src/+/8789062
+     # https://github.com/chromiumembedded/cef/issues/4354
+     'name': 'media_auxiliary_pixmap_planes_4354',
++  },
++  {
++    # VJDeck: let an embedder-owned capturer of a <video> element's own
++    # CompositorFrameSink keep receiving frames while the video is not drawn
++    # (WebMediaPlayer::SetForceSubmitForExternalCapture). Used by
++    # CefBrowserHost::StartVideoExport. Not upstream. Kept last so upstream
++    # additions do not conflict with it.
++    'name': 'vjdeck_video_export',
+   }
+ ]
+diff --git tools/cef_parser.py tools/cef_parser.py
+index c5521fe..99f6241 100644
+--- tools/cef_parser.py
++++ tools/cef_parser.py
+@@ -621,6 +621,9 @@ _simpletypes = {
+     'CefTouchHandleState': [
+         'cef_touch_handle_state_t', 'CefTouchHandleState()'
+     ],
++    'CefVideoExportSettings': [
++        'cef_video_export_settings_t', 'CefVideoExportSettings()'
++    ],
+     'CefThreadId': ['cef_thread_id_t', 'TID_UI'],
+     'CefTime': ['cef_time_t', 'CefTime()'],
+     'CefWindowHandle': ['cef_window_handle_t', 'kNullWindowHandle'],

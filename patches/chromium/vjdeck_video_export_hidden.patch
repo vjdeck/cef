@@ -1,0 +1,250 @@
+diff --git third_party/blink/public/platform/web_media_player.h third_party/blink/public/platform/web_media_player.h
+index 3859e57..2b0afb2 100644
+--- third_party/blink/public/platform/web_media_player.h
++++ third_party/blink/public/platform/web_media_player.h
+@@ -31,8 +31,10 @@
+ #ifndef THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MEDIA_PLAYER_H_
+ #define THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MEDIA_PLAYER_H_
+ 
++#include <memory>
+ #include <optional>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+@@ -53,6 +55,7 @@
+ namespace cc {
+ class PaintCanvas;
+ class PaintFlags;
++class ScopedKeepSurfaceAlive;
+ }  // namespace cc
+ 
+ namespace media {
+@@ -456,6 +459,22 @@ class WebMediaPlayer {
+   // empty GURL, which will be interpreted as "use the original URL".
+   virtual GURL GetSrcAfterRedirects() { return GURL(); }
+ 
++  // Keeps the video's current surface referenced by the page that embeds it,
++  // also while the element is not rendered at all (display:none,
++  // visibility:hidden, an empty box, a skipped content-visibility subtree,
++  // outside the paint cull rect, removed from the document). While
++  // |keep_alive_cb| is set, the player runs it with its current SurfaceId
++  // whenever that id changes and holds the result; a null callback drops the
++  // reference. Together with SetForceSubmitForExternalCapture(true), viz then
++  // aggregates the video's surface as an undrawn surface of the page, so an
++  // embedder-owned capturer of the video's frame sink keeps receiving frames.
++  // Used by CEF video frame export (VJDeck).
++  using SurfaceKeepAliveCallback =
++      base::RepeatingCallback<std::unique_ptr<cc::ScopedKeepSurfaceAlive>(
++          const viz::SurfaceId&)>;
++  virtual void SetSurfaceKeepAliveForExternalCapture(
++      SurfaceKeepAliveCallback keep_alive_cb) {}
++
+   // Register a request to be notified the next time a video frame is presented
+   // to the compositor. The request will be completed via
+   // WebMediaPlayerClient::OnRequestVideoFrameCallback(). The frame info can be
+diff --git third_party/blink/public/web/modules/mediastream/web_media_player_ms.h third_party/blink/public/web/modules/mediastream/web_media_player_ms.h
+index 815f3ca..92907c3 100644
+--- third_party/blink/public/web/modules/mediastream/web_media_player_ms.h
++++ third_party/blink/public/web/modules/mediastream/web_media_player_ms.h
+@@ -203,6 +203,9 @@ class BLINK_MODULES_EXPORT WebMediaPlayerMS
+   void EnabledStateChangedForWebRtcAudio(bool is_enabled) override;
+   int GetPlayerId() override { return player_id_; }
+   std::optional<viz::SurfaceId> GetSurfaceId() override;
++  void SetForceSubmitForExternalCapture(bool force_submit) override;
++  void SetSurfaceKeepAliveForExternalCapture(
++      SurfaceKeepAliveCallback keep_alive_cb) override;
+ 
+   base::WeakPtr<WebMediaPlayer> AsWeakPtr() override;
+ 
+@@ -235,6 +238,9 @@ class BLINK_MODULES_EXPORT WebMediaPlayerMS
+   // Switch to SurfaceLayer, either initially or from VideoLayer.
+   void ActivateSurfaceLayerForVideo(media::VideoTransformation video_transform);
+ 
++  // VJDeck video export: see WebMediaPlayer::SetSurfaceKeepAliveForExternalCapture().
++  void UpdateSurfaceKeepAliveForExternalCapture();
++
+   // Need repaint due to state change.
+   void RepaintInternal();
+ 
+@@ -382,6 +388,12 @@ class BLINK_MODULES_EXPORT WebMediaPlayerMS
+   // kUseSurfaceLayerForVideo feature.
+   std::unique_ptr<WebSurfaceLayerBridge> bridge_;
+ 
++  // VJDeck video export. |force_submit_for_external_capture_| is OR-ed with
++  // the Picture-in-Picture state wherever force-submit is computed.
++  bool force_submit_for_external_capture_ = false;
++  SurfaceKeepAliveCallback surface_keep_alive_cb_;
++  std::unique_ptr<cc::ScopedKeepSurfaceAlive> surface_keep_alive_;
++
+   // Whether the video is known to be opaque or not.
+   bool opaque_ = true;
+ 
+diff --git third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
+index b15df88..944160f 100644
+--- third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
++++ third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
+@@ -22,6 +22,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
++#include "cc/trees/layer_tree_host.h"
+ #include "media/base/media_content_type.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_track.h"
+@@ -644,6 +645,9 @@ void WebMediaPlayerMS::UnregisterContentsLayer(cc::Layer* layer) {
+ }
+ 
+ void WebMediaPlayerMS::OnSurfaceIdUpdated(viz::SurfaceId surface_id) {
++  // A new surface (first frame, size change) must stay referenced too.
++  UpdateSurfaceKeepAliveForExternalCapture();
++
+   // TODO(726619): Handle the behavior when Picture-in-Picture mode is
+   // disabled.
+   // The viz::SurfaceId may be updated when the video begins playback or when
+@@ -710,6 +714,42 @@ std::optional<viz::SurfaceId> WebMediaPlayerMS::GetSurfaceId() {
+   return std::nullopt;
+ }
+ 
++void WebMediaPlayerMS::SetForceSubmitForExternalCapture(bool force_submit) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (force_submit_for_external_capture_ == force_submit) {
++    return;
++  }
++  force_submit_for_external_capture_ = force_submit;
++  // Before the surface layer exists the value is picked up by
++  // ActivateSurfaceLayerForVideo().
++  if (!bridge_ || !client_) {
++    return;
++  }
++  PostCrossThreadTask(
++      *compositor_task_runner_, FROM_HERE,
++      CrossThreadBindOnce(
++          &WebMediaPlayerMSCompositor::SetForceSubmit,
++          CrossThreadUnretained(compositor_.get()),
++          force_submit || client_->GetDisplayType() ==
++                              WebMediaPlayer::DisplayType::kVideoPictureInPicture));
++}
++
++void WebMediaPlayerMS::SetSurfaceKeepAliveForExternalCapture(
++    SurfaceKeepAliveCallback keep_alive_cb) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  surface_keep_alive_cb_ = std::move(keep_alive_cb);
++  UpdateSurfaceKeepAliveForExternalCapture();
++}
++
++void WebMediaPlayerMS::UpdateSurfaceKeepAliveForExternalCapture() {
++  std::unique_ptr<cc::ScopedKeepSurfaceAlive> keep_alive;
++  if (surface_keep_alive_cb_ && bridge_ && bridge_->GetSurfaceId().is_valid()) {
++    keep_alive = surface_keep_alive_cb_.Run(bridge_->GetSurfaceId());
++  }
++  // The new reference is added before the old one goes away.
++  surface_keep_alive_ = std::move(keep_alive);
++}
++
+ base::WeakPtr<WebMediaPlayer> WebMediaPlayerMS::AsWeakPtr() {
+   return weak_this_;
+ }
+@@ -1329,7 +1369,8 @@ void WebMediaPlayerMS::ActivateSurfaceLayerForVideo(
+       CrossThreadBindOnce(&WebMediaPlayerMSCompositor::EnableSubmission,
+                           CrossThreadUnretained(compositor_.get()),
+                           bridge_->GetSurfaceId(), video_transform,
+-                          IsInPictureInPicture()));
++                          IsInPictureInPicture() ||
++                              force_submit_for_external_capture_));
+ 
+   // If the element is already in Picture-in-Picture mode, it means that it
+   // was set in this mode prior to this load, with a different
+@@ -1475,7 +1516,8 @@ void WebMediaPlayerMS::OnDisplayTypeChanged(
+       CrossThreadBindOnce(
+           &WebMediaPlayerMSCompositor::SetForceSubmit,
+           CrossThreadUnretained(compositor_.get()),
+-          display_type == WebMediaPlayer::DisplayType::kVideoPictureInPicture));
++          display_type == WebMediaPlayer::DisplayType::kVideoPictureInPicture ||
++              force_submit_for_external_capture_));
+ 
+   if (!watch_time_reporter_)
+     return;
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.cc third_party/blink/renderer/platform/media/web_media_player_impl.cc
+index c0e6863..e80ee05 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.cc
++++ third_party/blink/renderer/platform/media/web_media_player_impl.cc
+@@ -36,6 +36,7 @@
+ #include "base/trace_event/memory_dump_manager.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#include "cc/trees/layer_tree_host.h"
+ #include "components/viz/common/gpu/raster_context_provider.h"
+ #include "media/audio/null_audio_sink.h"
+ #include "media/base/audio_renderer_sink.h"
+@@ -777,6 +778,9 @@ void WebMediaPlayerImpl::UnregisterContentsLayer(cc::Layer* layer) {
+ }
+ 
+ void WebMediaPlayerImpl::OnSurfaceIdUpdated(viz::SurfaceId surface_id) {
++  // A new surface (first frame, size change) must stay referenced too.
++  UpdateSurfaceKeepAliveForExternalCapture();
++
+   // TODO(crbug.com/40522727): Handle the behavior when Picture-in-Picture mode
+   // is disabled.
+   // The viz::SurfaceId may be updated when the video begins playback or when
+@@ -3713,6 +3717,22 @@ WebMediaPlayerImpl::GetVideoFramePresentationMetadata() {
+   return compositor_->GetLastPresentedFrameMetadata();
+ }
+ 
++void WebMediaPlayerImpl::SetSurfaceKeepAliveForExternalCapture(
++    SurfaceKeepAliveCallback keep_alive_cb) {
++  DCHECK(main_task_runner_->BelongsToCurrentThread());
++  surface_keep_alive_cb_ = std::move(keep_alive_cb);
++  UpdateSurfaceKeepAliveForExternalCapture();
++}
++
++void WebMediaPlayerImpl::UpdateSurfaceKeepAliveForExternalCapture() {
++  std::unique_ptr<cc::ScopedKeepSurfaceAlive> keep_alive;
++  if (surface_keep_alive_cb_ && bridge_ && bridge_->GetSurfaceId().is_valid()) {
++    keep_alive = surface_keep_alive_cb_.Run(bridge_->GetSurfaceId());
++  }
++  // The new reference is added before the old one goes away.
++  surface_keep_alive_ = std::move(keep_alive);
++}
++
+ void WebMediaPlayerImpl::UpdateFrameIfStale() {
+   // `Unretained` is safe here because `compositor_` is destroyed on
+   // `vfc_task_runner_`. The destruction is queued from `this`' destructor,
+diff --git third_party/blink/renderer/platform/media/web_media_player_impl.h third_party/blink/renderer/platform/media/web_media_player_impl.h
+index ebea181..ee1df22 100644
+--- third_party/blink/renderer/platform/media/web_media_player_impl.h
++++ third_party/blink/renderer/platform/media/web_media_player_impl.h
+@@ -344,6 +344,8 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   void RequestVideoFrameCallback() override;
+   std::unique_ptr<WebMediaPlayer::VideoFramePresentationMetadata>
+   GetVideoFramePresentationMetadata() override;
++  void SetSurfaceKeepAliveForExternalCapture(
++      SurfaceKeepAliveCallback keep_alive_cb) override;
+   void UpdateFrameIfStale() override;
+ 
+   base::WeakPtr<WebMediaPlayer> AsWeakPtr() override;
+@@ -718,6 +720,10 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   // Switch to SurfaceLayer, either initially or from VideoLayer.
+   void ActivateSurfaceLayerForVideo();
+ 
++  // Renews |surface_keep_alive_| for the bridge's current SurfaceId, or drops
++  // it without a callback or surface.
++  void UpdateSurfaceKeepAliveForExternalCapture();
++
+   // Called by |compositor_| upon presenting a frame, after
+   // RequestAnimationFrame() is called.
+   void OnNewFramePresentedCallback();
+@@ -1038,6 +1044,12 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
+   // Whether embedded media experience is currently enabled.
+   bool embedded_media_experience_enabled_ = false;
+ 
++  // Set by SetSurfaceKeepAliveForExternalCapture(). |surface_keep_alive_|
++  // keeps the bridge's current surface referenced; renewed whenever the
++  // SurfaceId changes (UpdateSurfaceKeepAliveForExternalCapture()).
++  SurfaceKeepAliveCallback surface_keep_alive_cb_;
++  std::unique_ptr<cc::ScopedKeepSurfaceAlive> surface_keep_alive_;
++
+   // Whether surface layer is currently in use to display frames.
+   bool surface_layer_for_video_enabled_ = false;
+ 
