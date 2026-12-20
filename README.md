@@ -62,3 +62,16 @@ out 디렉터리가 달라서 서로의 빌드 결과를 무효화하지 않습�
 - 빌드 볼륨은 Spotlight 색인을 끕니다 (`sudo mdutil -i off <볼륨>`)
 
 GitHub Actions 러너로는 디스크와 시간이 모자라므로 로컬에서 빌드해 Releases에 올립니다.
+
+## 릴리스
+
+```sh
+scripts/package.sh ../dist/cef_binary_<버전>_macosarm64_minimal ../dist   # → ../dist/cef_binary_<버전>_macosarm64_vjdeck.tar.xz
+```
+
+`build.sh official`은 배포본을 저장소 위 폴더의 `dist/`(`CEF_BUILD_ROOT`를 정했으면 그 아래 `dist/`)에 둡니다.
+VJDeck의 `scripts/fetch-cef.sh`는 `_vjdeck.tar.xz`를 받아 `.cef/`에 풀기만 합니다. 이 묶음에는 `Versions/A` 구조로 바꾼
+framework, Release arm64로 미리 빌드한 `libcef_dll_wrapper.a`, 헤더, `LICENSE.txt`, `CREDITS.html`이 들어 있어
+VJDeck 쪽에는 CMake와 Ninja가 필요 없습니다. `package.sh`는 wrapper를 빌드하므로 CMake와 Ninja가 필요합니다
+(`brew install cmake ninja`). 릴리스에는 이 묶음과 함께 minimal 배포본 zip과 심볼 zip을 올리고, VJDeck의
+`fetch-cef.sh`에서 릴리스 태그, CEF 버전, 묶음의 SHA-256을 바꿉니다.
