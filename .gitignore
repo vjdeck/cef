@@ -1,0 +1,8 @@
+# 체크아웃·빌드 결과물은 저장소 밖(같은 볼륨의 다른 폴더)에 둡니다.
+/chromium_git/
+/depot_tools/
+/out/
+/dist/
+*.tar.xz
+*.tar.bz2
+.DS_Store
