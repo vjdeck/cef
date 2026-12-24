@@ -1,0 +1,84 @@
+diff --git include/cef_browser.h include/cef_browser.h
+index 27147e630..5822f38a6 100644
+--- include/cef_browser.h
++++ include/cef_browser.h
+@@ -1223,7 +1223,8 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
+   /// evaluated in the main world of |frame| that must return an
+   /// HTMLVideoElement. Frames are captured from the video's own compositor
+   /// surface at its natural size (or |settings| limits) and delivered to
+-  /// |handler| as shared textures (IOSurface on macOS, BGRA). The element
++  /// |handler| as shared textures (IOSurface on macOS, BGRA unless
++  /// |settings.allow_decoded_pictures| is set). The element
+   /// must belong to the document of |frame| or of a descendant frame in the
+   /// same renderer process whose DOM the expression can reach (usually a
+   /// same-origin <iframe>; this is not a strict same-origin check).
+diff --git include/cef_video_export.h include/cef_video_export.h
+index 61d47905d..189570cf1 100644
+--- include/cef_video_export.h
++++ include/cef_video_export.h
+@@ -127,7 +127,10 @@ class CefVideoExportHandler : public virtual CefBaseRefCounted {
+   /// Called for every captured frame. |info| describes the texture: on macOS
+   /// |info.shared_texture_io_surface| is an IOSurfaceRef whose GPU writes are
+   /// complete. The texture stays valid and unchanged until |frame| is
+-  /// released (see CefVideoFrameLease).
++  /// released (see CefVideoFrameLease). With
++  /// cef_video_export_settings_t.allow_decoded_pictures it may be the video
++  /// decoder's own NV12 picture: check its pixel format, and release |frame|
++  /// soon, because the decoder cannot reuse the picture before that.
+   ///
+   /*--cef()--*/
+   virtual void OnVideoFrame(CefRefPtr<CefVideoExport> video_export,
+diff --git include/internal/cef_types.h include/internal/cef_types.h
+index a6392b26e..9464b7038 100644
+--- include/internal/cef_types.h
++++ include/internal/cef_types.h
+@@ -4301,6 +4301,20 @@ typedef struct _cef_video_export_settings_t {
+   /// away.
+   ///
+   int keep_submitting_when_offscreen;
++
++  ///
++  /// Set to true (1) to accept the video decoder's own picture instead of an
++  /// RGB copy, when there is nothing else to draw. The IOSurface of such a
++  /// frame is NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) with
++  /// BT.709 samples that are not color managed: to match the browser window,
++  /// take the RGB values they give as gamma 1.961 and encode them as sRGB.
++  /// The surface must not be written to. Other videos (HDR, 10 bits, BT.601,
++  /// scaled down to |max_width| x |max_height|) still arrive as BGRA, and one
++  /// export may switch between the two at any frame, so check the pixel format
++  /// of each IOSurface: CefAcceleratedPaintInfo::format is BGRA for both. Mac
++  /// only.
++  ///
++  int allow_decoded_pictures;
+ } cef_video_export_settings_t;
+ #endif  // CEF_API_ADDED(CEF_EXPERIMENTAL)
+ 
+diff --git libcef/browser/video_export/video_export_impl.cc libcef/browser/video_export/video_export_impl.cc
+index 392504aa4..3e0f1c343 100644
+--- libcef/browser/video_export/video_export_impl.cc
++++ libcef/browser/video_export/video_export_impl.cc
+@@ -150,6 +150,7 @@ class CaptureConsumer : public viz::mojom::FrameSinkVideoConsumer {
+     capturer_->SetMinSizeChangePeriod(base::TimeDelta());
+     capturer_->SetAnimationFpsLockIn(false, 0.0f);
+     capturer_->SetAutoThrottlingEnabled(false);
++    capturer_->SetAllowDecodedPictures(settings_.allow_decoded_pictures);
+     const gfx::Size max_size(
+         ClampMaxDimension(settings_.max_width, kDefaultMaxSize.width()),
+         ClampMaxDimension(settings_.max_height, kDefaultMaxSize.height()));
+diff --git patch/patch.cfg patch/patch.cfg
+index b896674a2..71890390c 100644
+--- patch/patch.cfg
++++ patch/patch.cfg
+@@ -950,5 +950,12 @@ patches = [
+     # (WebMediaPlayer::SetSurfaceKeepAliveForExternalCapture). Applies on top
+     # of vjdeck_video_export. Not upstream.
+     'name': 'vjdeck_video_export_hidden',
++  },
++  {
++    # VJDeck: let a FrameSinkVideoCapturer hand out the video decoder's own
++    # IOSurface instead of an RGB copy when its target shows nothing else
++    # (FrameSinkVideoCapturer::SetAllowDecodedPictures). Applies on top of
++    # viz_capture_3826. Not upstream.
++    'name': 'vjdeck_decoded_pictures',
+   }
+ ]

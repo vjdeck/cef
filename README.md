@@ -26,7 +26,7 @@ Chromium 소스는 여기에 담지 않습니다. 이 저장소에는 다음만 
 | 0 (완료) | 패치 없이 CEF 브랜치를 빌드하고 VJDeck에 넣어 OBS CEF와 똑같이 동작하는지 확인 (코덱, 샌드박스, OSR zero-copy) |
 | 1 (A1, 완료) | 지정한 `<video>`의 프레임 싱크를 viz `FrameSinkVideoCapturer`로 잡아 새 CEF API(`CefBrowserHost::StartVideoExport`)로 IOSurface 프레임을 넘김. viz 패치 없음, GPU 작업은 viz 안에서만. 설계: [docs/design-video-frame-export.md](docs/design-video-frame-export.md) |
 | 1b (완료) | 숨긴 `<video>`(`display:none`, `visibility:hidden`, 0×0 등)와 같은 출처 iframe 안 영상도 내보냄. 그래서 VJDeck은 영상용 미러 없이 export만 씀. 설계: [docs/design-video-export-only.md](docs/design-video-export-only.md) |
-| 2 (A2, 필요할 때만) | 복사 없이 디코더가 만든 SharedImage의 IOSurface를 그대로 내보냄 |
+| 2 (A2, 완료) | 복사 없이 디코더가 만든 NV12 IOSurface를 그대로 내보냄(`allow_decoded_pictures`). 8비트 BT.709가 아니거나 다른 것을 함께 그려야 하는 프레임은 1의 방식으로 돌아감. 설계: [docs/design-decoded-pictures.md](docs/design-decoded-pictures.md) |
 
 패치는 Chrome 릴리스(약 4주)마다 리베이스해야 하므로 작게 유지합니다.
 

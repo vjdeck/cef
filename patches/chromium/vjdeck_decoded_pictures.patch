@@ -1,0 +1,642 @@
+diff --git components/viz/service/display/surface_aggregator.cc components/viz/service/display/surface_aggregator.cc
+index 88a2fb0..1c0e09b 100644
+--- components/viz/service/display/surface_aggregator.cc
++++ components/viz/service/display/surface_aggregator.cc
+@@ -896,7 +896,8 @@ void SurfaceAggregator::EmitSurfaceContent(
+   // hint that we will have a copy request soon, so we prevent |merge_pass| to
+   // avoid thrashing on the render pass backing allocation.
+   const bool has_video_capture = resolved_frame.HasCopyOutputRequests() ||
+-                                 surface->IsVideoCaptureOnFromClient();
++                                 (surface->IsVideoCaptureOnFromClient() &&
++                                  !surface->is_decoded_picture_taken());
+ 
+   const bool merge_pass = pass_is_mergeable && !has_video_capture;
+ 
+@@ -1010,8 +1011,7 @@ void SurfaceAggregator::EmitSurfaceContent(
+     dest_pass_list_->push_back(std::move(copy_pass));
+   }
+ 
+-  if (surface->IsVideoCaptureOnFromClient()) {
+-    CHECK(!merge_pass);
++  if (surface->IsVideoCaptureOnFromClient() && !merge_pass) {
+     dest_pass_list_->back()->video_capture_enabled = true;
+   }
+ 
+diff --git components/viz/service/frame_sinks/compositor_frame_sink_support.cc components/viz/service/frame_sinks/compositor_frame_sink_support.cc
+index 4cb47bd..041a17a 100644
+--- components/viz/service/frame_sinks/compositor_frame_sink_support.cc
++++ components/viz/service/frame_sinks/compositor_frame_sink_support.cc
+@@ -1452,6 +1452,8 @@ void CompositorFrameSinkSupport::RequestCopyOfOutput(
+     std::unique_ptr<PendingCopyOutputRequest> pending_copy_output_request) {
+   copy_output_requests_.push_back(std::move(pending_copy_output_request));
+   if (last_activated_surface_id_.is_valid()) {
++    surface_manager_->GetSurfaceForId(last_activated_surface_id_)
++        ->set_is_decoded_picture_taken(false);
+     BeginFrameAck ack;
+     ack.has_damage = true;
+     surface_manager_->SurfaceModified(
+@@ -1460,6 +1462,39 @@ void CompositorFrameSinkSupport::RequestCopyOfOutput(
+   }
+ }
+ 
++bool CompositorFrameSinkSupport::AcquireDecodedPicture(
++    TransferableResource* resource,
++    base::OnceClosure* release) {
++  if (!last_activated_surface_id_.is_valid()) {
++    return false;
++  }
++  Surface* surface =
++      surface_manager_->GetSurfaceForId(last_activated_surface_id_);
++  const TransferableResource* picture = surface->GetDecodedVideoPicture();
++  if (!picture) {
++    return false;
++  }
++  // Without this, a video that is not on screen counts as never drawn and
++  // ShouldSendBeginFrame() slows it down. Drawing for a copy request does the
++  // same.
++  surface->MarkAsDrawn();
++  surface->set_is_decoded_picture_taken(true);
++  *resource = *picture;
++  RefResources({*picture});
++  *release = base::BindOnce(&CompositorFrameSinkSupport::ReleaseDecodedPicture,
++                            weak_factory_.GetWeakPtr(), *picture);
++  return true;
++}
++
++void CompositorFrameSinkSupport::ReleaseDecodedPicture(
++    const TransferableResource& resource) {
++  std::vector<ReturnedResourceViz> returned =
++      TransferableResource::ReturnResourcesViz({resource});
++  // As in Surface: no point in returning the same sync token to the sender.
++  returned.front().sync_token.Clear();
++  UnrefResources(std::move(returned));
++}
++
+ const CompositorFrameMetadata*
+ CompositorFrameSinkSupport::GetLastActivatedFrameMetadata() {
+   if (!last_activated_surface_id_.is_valid()) {
+diff --git components/viz/service/frame_sinks/compositor_frame_sink_support.h components/viz/service/frame_sinks/compositor_frame_sink_support.h
+index ee16221..1a254a5 100644
+--- components/viz/service/frame_sinks/compositor_frame_sink_support.h
++++ components/viz/service/frame_sinks/compositor_frame_sink_support.h
+@@ -258,6 +258,8 @@ class VIZ_SERVICE_EXPORT CompositorFrameSinkSupport
+   void OnClientCaptureStopped() override;
+   void RequestCopyOfOutput(std::unique_ptr<PendingCopyOutputRequest>
+                                pending_copy_output_request) override;
++  bool AcquireDecodedPicture(TransferableResource* resource,
++                             base::OnceClosure* release) override;
+   const CompositorFrameMetadata* GetLastActivatedFrameMetadata() override;
+ 
+   HitTestAggregator* GetHitTestAggregator();
+@@ -299,6 +301,8 @@ class VIZ_SERVICE_EXPORT CompositorFrameSinkSupport
+       base::OnceCallback<void()> callback);
+ 
+  private:
++  void ReleaseDecodedPicture(const TransferableResource& resource);
++
+   friend class AckOnSurfaceActivationWhenInteractiveTest;
+   friend class CompositorFrameSinkSupportTestBase;
+   friend class DisplayTest;
+diff --git components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider.h components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider.h
+index 250716f..c6f9723 100644
+--- components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider.h
++++ components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider.h
+@@ -6,10 +6,15 @@
+ #define COMPONENTS_VIZ_SERVICE_FRAME_SINKS_GMB_VIDEO_FRAME_POOL_CONTEXT_PROVIDER_H_
+ 
+ #include <memory>
++#include <utility>
++#include <vector>
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/scoped_refptr.h"
++#include "gpu/command_buffer/common/mailbox.h"
++#include "gpu/command_buffer/common/sync_token.h"
+ #include "media/gfx/renderable_mappable_shared_image_video_frame_pool.h"
++#include "ui/gfx/gpu_memory_buffer_handle.h"
+ 
+ namespace viz {
+ 
+@@ -28,6 +33,16 @@ class GmbVideoFramePoolContextProvider {
+   virtual std::unique_ptr<
+       media::RenderableMappableSharedImageVideoFramePool::Context>
+   CreateContext(base::OnceClosure on_context_lost) = 0;
++
++  // VJDeck: looks up the IOSurface behind |mailbox| once |sync_tokens| are
++  // released and runs |callback| with it (empty if there is none) on the
++  // current sequence.
++  virtual void GetIOSurfaceHandle(
++      const gpu::Mailbox& mailbox,
++      std::vector<gpu::SyncToken> sync_tokens,
++      base::OnceCallback<void(gfx::GpuMemoryBufferHandle)> callback) {
++    std::move(callback).Run(gfx::GpuMemoryBufferHandle());
++  }
+ };
+ 
+ }  // namespace viz
+diff --git components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.cc components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.cc
+index 0e1b77a..af97baa 100644
+--- components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.cc
++++ components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.cc
+@@ -16,6 +16,7 @@
+ #include "gpu/command_buffer/service/scheduler_sequence.h"
+ #include "gpu/command_buffer/service/shared_context_state.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
+ #include "gpu/command_buffer/service/shared_image_interface_in_process.h"
+ #include "gpu/ipc/common/gpu_client_ids.h"
+ 
+@@ -169,4 +170,24 @@ GmbVideoFramePoolContextProviderImpl::CreateContext(
+                                                     std::move(on_context_lost));
+ }
+ 
++void GmbVideoFramePoolContextProviderImpl::GetIOSurfaceHandle(
++    const gpu::Mailbox& mailbox,
++    std::vector<gpu::SyncToken> sync_tokens,
++    base::OnceCallback<void(gfx::GpuMemoryBufferHandle)> callback) {
++  if (!lookup_sequence_) {
++    lookup_sequence_ = std::make_unique<gpu::SchedulerSequence>(
++        gpu_service_->GetGpuScheduler(), gpu_service_->main_runner(),
++        /*target_thread_is_always_available=*/true);
++  }
++  lookup_sequence_->ScheduleTask(
++      base::BindOnce(
++          [](gpu::SharedImageManager* manager, const gpu::Mailbox& mailbox,
++             base::OnceCallback<void(gfx::GpuMemoryBufferHandle)> callback) {
++            std::move(callback).Run(manager->GetIOSurfaceHandle(mailbox));
++          },
++          base::Unretained(gpu_service_->shared_image_manager()), mailbox,
++          base::BindPostTaskToCurrentDefault(std::move(callback))),
++      std::move(sync_tokens), gpu::SyncToken());
++}
++
+ }  // namespace viz
+diff --git components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.h components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.h
+index b4ffa46..ea61270 100644
+--- components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.h
++++ components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider_impl.h
+@@ -11,6 +11,10 @@
+ #include "components/viz/service/viz_service_export.h"
+ #include "media/gfx/renderable_mappable_shared_image_video_frame_pool.h"
+ 
++namespace gpu {
++class SingleTaskSequence;
++}
++
+ namespace viz {
+ 
+ class GpuServiceImpl;
+@@ -29,9 +33,14 @@ class VIZ_SERVICE_EXPORT GmbVideoFramePoolContextProviderImpl
+ 
+   std::unique_ptr<media::RenderableMappableSharedImageVideoFramePool::Context>
+   CreateContext(base::OnceClosure on_context_lost) override;
++  void GetIOSurfaceHandle(
++      const gpu::Mailbox& mailbox,
++      std::vector<gpu::SyncToken> sync_tokens,
++      base::OnceCallback<void(gfx::GpuMemoryBufferHandle)> callback) override;
+ 
+  private:
+   const raw_ptr<GpuServiceImpl> gpu_service_;
++  std::unique_ptr<gpu::SingleTaskSequence> lookup_sequence_;
+ };
+ 
+ }  // namespace viz
+diff --git components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
+index 3560069..36b0449 100644
+--- components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
++++ components/viz/service/frame_sinks/video_capture/capturable_frame_sink.h
+@@ -8,7 +8,9 @@
+ #include <memory>
+ #include <variant>
+ 
++#include "base/functional/callback.h"
+ #include "base/time/time.h"
++#include "components/viz/common/resources/transferable_resource.h"
+ #include "components/viz/common/surfaces/region_capture_bounds.h"
+ #include "components/viz/common/surfaces/video_capture_target.h"
+ #include "components/viz/service/surfaces/pending_copy_output_request.h"
+@@ -99,6 +101,14 @@ class CapturableFrameSink {
+   virtual void RequestCopyOfOutput(std::unique_ptr<PendingCopyOutputRequest>
+                                        pending_copy_output_request) = 0;
+ 
++  // VJDeck: if the active frame is nothing but one decoded video picture,
++  // copies its resource to |resource|, keeps it from returning to the decoder
++  // until |release| is run on this sequence, and returns true.
++  virtual bool AcquireDecodedPicture(TransferableResource* resource,
++                                     base::OnceClosure* release) {
++    return false;
++  }
++
+   // Returns the CompositorFrameMetadata of the last activated CompositorFrame.
+   // Return null if no CompositorFrame has activated yet.
+   virtual const CompositorFrameMetadata* GetLastActivatedFrameMetadata() = 0;
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+index bb0ecd2..4360bd8 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+@@ -18,6 +18,7 @@
+ #include "base/metrics/histogram_macros.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/stringprintf.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/default_tick_clock.h"
+ #include "base/time/time.h"
+@@ -28,6 +29,7 @@
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/frame_sinks/copy_output_util.h"
+ #include "components/viz/common/surfaces/local_surface_id.h"
++#include "components/viz/service/frame_sinks/gmb_video_frame_pool_context_provider.h"
+ #include "components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_manager.h"
+ #include "components/viz/service/frame_sinks/video_capture/mappable_shared_image_video_frame_pool.h"
+ #include "components/viz/service/frame_sinks/video_capture/shared_memory_video_frame_pool.h"
+@@ -267,6 +269,7 @@ void FrameSinkVideoCapturerImpl::SetResolvedTarget(
+     resolved_target_->DetachCaptureClient(this);
+   }
+   resolved_target_ = target;
++  target_has_decoded_pictures_ = true;
+   if (resolved_target_) {
+     resolved_target_->AttachCaptureClient(this);
+     RefreshEntireSourceNow();
+@@ -372,6 +375,11 @@ void FrameSinkVideoCapturerImpl::SetMinSizeChangePeriod(
+   oracle_->SetMinSizeChangePeriod(min_period);
+ }
+ 
++void FrameSinkVideoCapturerImpl::SetAllowDecodedPictures(bool allow) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  allow_decoded_pictures_ = allow;
++}
++
+ void FrameSinkVideoCapturerImpl::SetAnimationFpsLockIn(
+     bool enabled,
+     float majority_damaged_pixel_min_ratio) {
+@@ -918,6 +926,11 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+   CHECK(!source_size.IsEmpty());
+   CHECK_EQ(region_properties->render_pass_subrect.size(), source_size);
+ 
++  if (MaybeCaptureDecodedPicture(event_time, frame_metadata,
++                                 *region_properties)) {
++    return;
++  }
++
+   const bool can_resurrect_content = CanResurrectFrame(capture_size);
+   scoped_refptr<VideoFrame> frame;
+   if (can_resurrect_content) {
+@@ -1300,6 +1313,93 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+                                                  std::move(request)));
+ }
+ 
++bool FrameSinkVideoCapturerImpl::MaybeCaptureDecodedPicture(
++    base::TimeTicks event_time,
++    const CompositorFrameMetadata& frame_metadata,
++    const CapturableFrameSink::RegionProperties& region_properties) {
++#if BUILDFLAG(IS_APPLE)
++  const gfx::Size size = oracle_->source_size();
++  if (!allow_decoded_pictures_ || !target_has_decoded_pictures_ ||
++      pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++      buffer_format_preference_ !=
++          mojom::BufferFormatPreference::kPreferMappableSharedImage ||
++      !gmb_video_frame_pool_context_provider_ || !overlays_.empty() ||
++      !IsEntireTabCapture(target_->sub_target) ||
++      oracle_->capture_size() != size ||
++      num_frames_in_flight_ >= kFramePoolCapacity) {
++    return false;
++  }
++  TransferableResource resource;
++  base::OnceClosure release;
++  if (!resolved_target_->AcquireDecodedPicture(&resource, &release)) {
++    return false;
++  }
++  // Returns the picture to the decoder when the last reference to |frame| goes
++  // away, on whatever thread that happens.
++  scoped_refptr<VideoFrame> frame = VideoFrame::WrapSharedImage(
++      media::PIXEL_FORMAT_NV12, resource.shared_image(), gpu::SyncToken(),
++      base::IgnoreArgs<const gpu::SyncToken&>(
++          base::BindPostTaskToCurrentDefault(std::move(release))),
++      gfx::Rect(size), size, base::TimeDelta());
++  if (!frame) {
++    return false;
++  }
++
++  const base::TimeTicks now = clock_->NowTicks();
++  const int64_t capture_frame_number = next_capture_frame_number_++;
++  VideoFrameMetadata& metadata = frame->metadata();
++  metadata.capture_begin_time = now;
++  metadata.capture.counter = capture_frame_number;
++  metadata.capture.source_size = size;
++  metadata.capture.update_rect = gfx::Rect(size);
++  metadata.capture.version = capture_version();
++  metadata.reference_time = event_time;
++  metadata.frame_sequence =
++      frame_metadata.begin_frame_ack.frame_id.sequence_number;
++  metadata.source_id = frame_metadata.begin_frame_ack.frame_id.source_id;
++  TRACE_EVENT_BEGIN("gpu.capture", "FrameInUse", FrameInUseTrack(metadata));
++  TRACE_EVENT_BEGIN("gpu.capture", "Capture", CaptureTrack(metadata));
++
++  const OracleFrameNumber oracle_frame_number = oracle_->next_frame_number();
++  oracle_->RecordCapture(GetPipelineUtilization());
++  dirty_rect_ = gfx::Rect();
++  FrameCapture frame_capture(capture_frame_number, oracle_frame_number,
++                             content_version_, gfx::Rect(size),
++                             region_properties, std::move(frame), now);
++  gmb_video_frame_pool_context_provider_->GetIOSurfaceHandle(
++      resource.mailbox(),
++      resource.shared_image()->GetSyncTokensForDisplayCompositor(
++          resource.sync_token()),
++      base::BindOnce(&FrameSinkVideoCapturerImpl::DidGetDecodedPicture,
++                     capture_weak_factory_.GetWeakPtr(),
++                     std::move(frame_capture)));
++  return true;
++#else
++  return false;
++#endif
++}
++
++void FrameSinkVideoCapturerImpl::DidGetDecodedPicture(
++    FrameCapture frame_capture,
++    gfx::GpuMemoryBufferHandle handle) {
++#if BUILDFLAG(IS_APPLE)
++  if (handle.type == gfx::IO_SURFACE_BUFFER) {
++    frame_capture.decoded_picture = handle.io_surface();
++    frame_capture.CaptureSucceeded();
++  } else {
++    frame_capture.CaptureFailed(
++        CaptureResult::kMappableSharedImageReadbackFailed);
++    target_has_decoded_pictures_ = false;
++  }
++#endif
++  const bool success = frame_capture.success();
++  OnFrameReadyForDelivery(frame_capture);
++  if (!success) {
++    // Now with a copy.
++    RefreshNow();
++  }
++}
++
+ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+     FrameCapture frame_capture,
+     std::unique_ptr<CopyOutputResult> result) {
+@@ -1598,7 +1698,16 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+ 
+   // Clone a handle to the shared memory backing the populated video frame, to
+   // send to the consumer.
+-  auto handle = frame_pool_->CloneHandleForDelivery(*frame);
++  media::mojom::VideoBufferHandlePtr handle;
++#if BUILDFLAG(IS_APPLE)
++  if (frame_capture.decoded_picture) {
++    handle = media::mojom::VideoBufferHandle::NewGpuMemoryBufferHandle(
++        gfx::GpuMemoryBufferHandle(frame_capture.decoded_picture));
++  }
++#endif
++  if (!handle) {
++    handle = frame_pool_->CloneHandleForDelivery(*frame);
++  }
+   CHECK(handle);
+   CHECK(!handle->is_read_only_shmem_region() ||
+         handle->get_read_only_shmem_region().IsValid());
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
+index 1504c43..4ae916a 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
+@@ -22,6 +22,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "base/unguessable_token.h"
++#include "build/build_config.h"
+ #include "components/viz/common/quads/compositor_frame_metadata.h"
+ #include "components/viz/common/surfaces/frame_sink_id.h"
+ #include "components/viz/common/surfaces/video_capture_target.h"
+@@ -41,6 +42,7 @@
+ #include "services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/vector2d_f.h"
++#include "ui/gfx/gpu_memory_buffer_handle.h"
+ 
+ namespace gfx {
+ class Size;
+@@ -134,6 +136,7 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+                                 const gfx::Size& max_size,
+                                 bool use_fixed_aspect_ratio) final;
+   void SetAutoThrottlingEnabled(bool enabled) final;
++  void SetAllowDecodedPictures(bool allow) final;
+   void SetAnimationFpsLockIn(bool enabled,
+                              float majority_damaged_pixel_min_ratio) final;
+   void SetIsSecure(bool is_secure) final;
+@@ -357,6 +360,11 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+     // When the request for capture was made.
+     base::TimeTicks request_time;
+ 
++#if BUILDFLAG(IS_APPLE)
++    // VJDeck: set if |frame| is the decoder's own picture, not a pool buffer.
++    gfx::ScopedIOSurface decoded_picture;
++#endif
++
+    private:
+     // A copy of the frame's metadata retained even if the original frame is
+     // discarded.
+@@ -366,6 +374,18 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+     CaptureResult result_ = CaptureResult::kPending;
+   };
+ 
++  // VJDeck: if the target shows nothing but one decoded video picture, starts
++  // delivering that picture itself and returns true: no copy, no conversion.
++  bool MaybeCaptureDecodedPicture(
++      base::TimeTicks event_time,
++      const CompositorFrameMetadata& frame_metadata,
++      const CapturableFrameSink::RegionProperties& region_properties);
++  void DidGetDecodedPicture(FrameCapture frame_capture,
++                            gfx::GpuMemoryBufferHandle handle);
++  // VJDeck: turned off for a target whose pictures have no IOSurface.
++  bool allow_decoded_pictures_ = false;
++  bool target_has_decoded_pictures_ = true;
++
+   // Extracts the image data from the copy output result, populating the
+   // content region of a [possibly letterboxed] video frame.
+   void DidCopyFrame(FrameCapture capture,
+diff --git components/viz/service/surfaces/surface.cc components/viz/service/surfaces/surface.cc
+index cb551b4..adda30d 100644
+--- components/viz/service/surfaces/surface.cc
++++ components/viz/service/surfaces/surface.cc
+@@ -24,6 +24,7 @@
+ #include "base/trace_event/traced_value.h"
+ #include "components/viz/common/features.h"
+ #include "components/viz/common/quads/compositor_render_pass.h"
++#include "components/viz/common/quads/texture_draw_quad.h"
+ #include "components/viz/common/resources/returned_resource.h"
+ #include "components/viz/common/resources/transferable_resource.h"
+ #include "components/viz/common/surfaces/parent_local_surface_id_allocator.h"
+@@ -971,6 +972,44 @@ const CompositorFrame& Surface::GetActiveFrame() const {
+   return active_frame_data_->frame;
+ }
+ 
++const TransferableResource* Surface::GetDecodedVideoPicture() const {
++  if (!HasActiveFrame()) {
++    return nullptr;
++  }
++  const CompositorFrame& frame = GetActiveFrame();
++  if (frame.render_pass_list.size() != 1 || frame.resource_list.size() != 1) {
++    return nullptr;
++  }
++  const CompositorRenderPass& pass = *frame.render_pass_list.front();
++  if (pass.quad_list.size() != 1 ||
++      pass.quad_list.front()->material != TextureDrawQuad::kMaterial) {
++    return nullptr;
++  }
++  const auto* quad = TextureDrawQuad::MaterialCast(pass.quad_list.front());
++  const SharedQuadState& state = *quad->shared_quad_state;
++  const TransferableResource& resource = frame.resource_list.front();
++  const gfx::Size size = resource.GetSize();
++  if (!quad->is_video_frame || quad->resource_id != resource.id ||
++      quad->protected_video_type != gfx::ProtectedVideoType::kClear ||
++      resource.GetIsSoftware() ||
++      resource.GetFormat() != MultiPlaneFormat::kNV12 ||
++      // What media code makes of BT.709 video on the Mac. The consumer gets
++      // the samples without color management and has to know what they are.
++      resource.GetColorSpace() !=
++          gfx::ColorSpace(gfx::ColorSpace::PrimaryID::BT709,
++                          gfx::ColorSpace::TransferID::BT709_APPLE,
++                          gfx::ColorSpace::MatrixID::BT709,
++                          gfx::ColorSpace::RangeID::LIMITED) ||
++      pass.output_rect != gfx::Rect(size) || quad->rect != gfx::Rect(size) ||
++      quad->visible_rect != quad->rect ||
++      quad->GetUnnormalizedTexCoords(size) != gfx::RectF(gfx::SizeF(size)) ||
++      !state.quad_to_target_transform.IsIdentity() || state.opacity != 1.f ||
++      state.clip_rect.has_value()) {
++    return nullptr;
++  }
++  return &resource;
++}
++
+ const CompositorFrameMetadata& Surface::GetActiveFrameMetadata() const {
+   DCHECK(active_frame_data_);
+   return active_frame_data_->frame.metadata;
+diff --git components/viz/service/surfaces/surface.h components/viz/service/surfaces/surface.h
+index 03ad9c3..9f48cf1 100644
+--- components/viz/service/surfaces/surface.h
++++ components/viz/service/surfaces/surface.h
+@@ -211,6 +211,15 @@ class VIZ_SERVICE_EXPORT Surface final : public FrameSinkObserver {
+   // Note that we prefer to call GetActiveFrameMetadata or
+   // GetFrameIntervalInputs if the only thing that is required from the frame.
+   const CompositorFrame& GetActiveFrame() const;
++  // VJDeck: the active frame's only resource if the frame shows nothing but
++  // one whole, unscaled, opaque video picture in 8-bit 4:2:0 BT.709;
++  // otherwise null.
++  const TransferableResource* GetDecodedVideoPicture() const;
++  // VJDeck: whether the last capture took that picture instead of a copy.
++  bool is_decoded_picture_taken() const { return is_decoded_picture_taken_; }
++  void set_is_decoded_picture_taken(bool taken) {
++    is_decoded_picture_taken_ = taken;
++  }
+   const CompositorFrameMetadata& GetActiveFrameMetadata() const;
+   const FrameIntervalInputs& GetFrameIntervalInputs() const;
+   gfx::ContentColorUsage GetActiveFrameContentColorUsage() const {
+@@ -465,6 +474,7 @@ class VIZ_SERVICE_EXPORT Surface final : public FrameSinkObserver {
+   bool is_fallback_ = false;
+ 
+   bool is_latency_info_taken_ = false;
++  bool is_decoded_picture_taken_ = false;
+ 
+   // Indicates there is a pending `CopyOutputRequest` against
+   // `pending_copy_surface_id_`. When valid, it keeps `pending_copy_surface_id_`
+diff --git gpu/command_buffer/service/shared_image/compound_image_backing.cc gpu/command_buffer/service/shared_image/compound_image_backing.cc
+index 0b49931..b3e6426 100644
+--- gpu/command_buffer/service/shared_image/compound_image_backing.cc
++++ gpu/command_buffer/service/shared_image/compound_image_backing.cc
+@@ -1548,6 +1548,17 @@ gfx::GpuMemoryBufferHandle CompoundImageBacking::GetGpuMemoryBufferHandle() {
+   return element.backing->GetGpuMemoryBufferHandle();
+ }
+ 
++gfx::GpuMemoryBufferHandle CompoundImageBacking::GetIOSurfaceHandle() {
++  AutoLock auto_lock(this);
++  const ElementHolder& element = elements_[0];
++  if (!element.backing ||
++      element.backing->GetType() != SharedImageBackingType::kIOSurface ||
++      !HasLatestContent(element)) {
++    return gfx::GpuMemoryBufferHandle();
++  }
++  return element.backing->GetGpuMemoryBufferHandle();
++}
++
+ scoped_refptr<gfx::NativePixmap> CompoundImageBacking::GetNativePixmap() {
+   // The purpose of this function is to get NativePixmap for overlay testing,
+   // so it needs be the same NativePixmap that we would later get from the
+diff --git gpu/command_buffer/service/shared_image/compound_image_backing.h gpu/command_buffer/service/shared_image/compound_image_backing.h
+index cd5c91b..f516853 100644
+--- gpu/command_buffer/service/shared_image/compound_image_backing.h
++++ gpu/command_buffer/service/shared_image/compound_image_backing.h
+@@ -234,6 +234,9 @@ class GPU_GLES2_EXPORT CompoundImageBacking
+   // CompoundImageBacking needs to propagate this call to all its elements.
+   void MarkForDestruction() override;
+   gfx::GpuMemoryBufferHandle GetGpuMemoryBufferHandle() override;
++  // VJDeck: the IOSurface the image was created with, or an empty handle if
++  // there is none or another element has newer content.
++  gfx::GpuMemoryBufferHandle GetIOSurfaceHandle();
+   scoped_refptr<gfx::NativePixmap> GetNativePixmap() override;
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git gpu/command_buffer/service/shared_image/shared_image_manager.cc gpu/command_buffer/service/shared_image/shared_image_manager.cc
+index 6402c74..45d153f 100644
+--- gpu/command_buffer/service/shared_image/shared_image_manager.cc
++++ gpu/command_buffer/service/shared_image/shared_image_manager.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "gpu/command_buffer/service/shared_image/compound_image_backing.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
+ 
+ #include <inttypes.h>
+@@ -181,6 +182,21 @@ SharedImageBacking* SharedImageManager::GetBacking(
+   return it != images_.end() ? it->second.get() : nullptr;
+ }
+ 
++gfx::GpuMemoryBufferHandle SharedImageManager::GetIOSurfaceHandle(
++    const Mailbox& mailbox) {
++  CALLED_ON_VALID_THREAD();
++  AutoLock autolock(this);
++  auto* backing = GetBacking(mailbox);
++  if (backing && backing->GetType() == SharedImageBackingType::kIOSurface) {
++    return backing->GetGpuMemoryBufferHandle();
++  }
++  // Decoder pictures come wrapped in a compound backing.
++  if (backing && backing->GetType() == SharedImageBackingType::kCompound) {
++    return static_cast<CompoundImageBacking*>(backing)->GetIOSurfaceHandle();
++  }
++  return gfx::GpuMemoryBufferHandle();
++}
++
+ std::unique_ptr<SharedImageRepresentationFactoryRef>
+ SharedImageManager::AddSecondaryReference(const Mailbox& mailbox,
+                                           MemoryTypeTracker* tracker) {
+diff --git gpu/command_buffer/service/shared_image/shared_image_manager.h gpu/command_buffer/service/shared_image/shared_image_manager.h
+index 17611bd..fc48d05 100644
+--- gpu/command_buffer/service/shared_image/shared_image_manager.h
++++ gpu/command_buffer/service/shared_image/shared_image_manager.h
+@@ -111,6 +111,8 @@ class GPU_GLES2_EXPORT SharedImageManager
+   std::unique_ptr<WebNNTensorRepresentation> ProduceWebNNTensor(
+       const Mailbox& mailbox,
+       MemoryTypeTracker* ref);
++  // VJDeck: the IOSurface behind |mailbox|, or an empty handle.
++  gfx::GpuMemoryBufferHandle GetIOSurfaceHandle(const Mailbox& mailbox);
+   std::unique_ptr<OverlayImageRepresentation> ProduceOverlay(
+       const Mailbox& mailbox,
+       MemoryTypeTracker* ref);
+diff --git services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
+index c021c57..3dad1a8 100644
+--- services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
++++ services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
+@@ -164,6 +164,14 @@ interface FrameSinkVideoCapturer {
+   // Default, if never called: true.
+   SetAutoThrottlingEnabled(bool enabled);
+ 
++  // VJDeck: whether a frame may be the video decoder's own picture instead of
++  // a buffer in the requested format, when the target shows nothing else. The
++  // consumer then gets an NV12 IOSurface (BT.709, video range), which must not
++  // be written to. Only with ARGB and `kPreferMappableSharedImage`.
++  //
++  // Default, if never called: false.
++  SetAllowDecodedPictures(bool allow);
++
+   // Determines whether the capturer should detect animations and aim to match
+   // their frame rate. If |enabled| is true, the capturer will attempt to
+   // identify the majority damaged rect and its animation frame rate,
